@@ -1,0 +1,121 @@
+---
+slug: multi-region
+journey: chirp
+part: 10
+title: How multi-region active-active made Chirp fast everywhere
+chirpMoment: Year 2.75. Chirp's growth is now in APAC and EU. A Sydney user waits 240ms per request to the us-east-1 origin. Speed of light is not a feature flag.
+topic: multi-region-active-active
+topics: [multi-region-active-active, crdts, consistency-models]
+---
+
+Sana forwarded the Sydney ticket on a Tuesday morning with the subject *speed of light.*
+
+The ticket was five words. *Chirp is slow. 240ms.* The user's handle was `@benfromsydney` and he had a photograph of a very content-looking border collie as his avatar. Maya read it twice.
+
+"It's not a bug," she said, standing in Sana's cubicle. "It's where we're hosted."
+
+"I know."
+
+"A round-trip from Sydney to Virginia is two-forty on a good day. Before our application does anything. For a timeline that makes six sequential calls, that's a second and a half. Ben isn't wrong."
+
+"I know."
+
+"We're going to need a second region."
+
+"We're going to need a third. If we do EU and not APAC, we fix half the complaint."
+
+Maya looked at Sana. Sana looked at Maya. They walked together to Narwhal, where Priya was already standing at the whiteboard, because Priya had read the same ticket on her phone at breakfast.
+
+## Three regions, which was the decision before the hard decision
+
+"us-east-1, eu-west-1, ap-southeast-2." Priya had drawn three circles. "GeoDNS routes users to the nearest. Reads served locally. Writes served locally. Then the data has to agree."
+
+"And there we are," Maya said.
+
+"And there we are."
+
+The data-has-to-agree problem had two honest answers and one dishonest one. Priya laid them out on the board like she was teaching a class, because in a sense she was — Darius and Sana had read about this but had never shipped it, and Jordan Reyes, the new data engineer who had started three weeks earlier, was leaning in the doorway with a coffee.
+
+**Honest answer one.** Strong consistency across regions. Every write synchronously replicated to all three regions, Paxos-style. Correct in the sense that the data is always the same everywhere. Adds 200 milliseconds-plus to every write, cross-region round trip. Chirp's write path was already near its latency budget. A posting flow that took half a second would become one that took a second. The product would feel worse everywhere in exchange for feeling consistent nowhere.
+
+**Honest answer two.** Eventual consistency. Writes commit locally in whatever region received them. Replicate asynchronously to the other two. Fast. But now a Sydney user might see a London user's post a few seconds after the London user does. And concurrent updates in two regions need resolution.
+
+**Dishonest answer.** *We'll figure it out.*
+
+"We're not doing three," Priya said.
+
+"We're doing two. The real kind."
+
+She wrote on the board, under *two*, in the handwriting she only used when she was about to make a point: *and we engineer for the conflict cases.*
+
+## The data audit, which was Jordan's week
+
+Jordan Reyes, new, hadn't shipped anything yet. Maya had been waiting for a project he could own. This was it.
+
+"Go through every table," Priya told him. "Every one. Classify each row of data by what happens when it exists in two regions concurrently."
+
+Jordan came back five days later with a spreadsheet.
+
+**Posts**: append-only. A post exists or doesn't. Ordered by timestamp. Two regions can't conflict on creating a post — each post has one author, who is on one region. No conflict.
+
+**Follows**: additive. `A follows B` is a fact that can only be made true, then unmade. Two regions both recording *A follows B* just agree with each other. The unfollow is a tombstone with a timestamp — last write wins is safe because it's one user making the decision.
+
+**Deletes**: tombstones with timestamps. Safe to replicate.
+
+**Likes on a post**: *this one is interesting.* Two users in two regions can like the same post concurrently. If each region increments a local counter and ships the delta, naive last-write-wins would lose a like.
+
+**Set of users muting a chirp**: concurrent mute in one region and unmute in another. A race. If we resolve it wrong, we unmute someone who explicitly muted.
+
+He had circled the last two in red.
+
+"Those," he said, "are the real problems. Everything else resolves itself by being the shape it already is."
+
+Darius whistled. "So we need…"
+
+"CRDTs," Priya said. "For those two. Everything else can be eventual-consistent with a timestamp."
+
+## The G-Counter, for likes
+
+Jordan explained it the next morning with a marker in his hand and a diagram that looked, to Maya, like a very simple thing being drawn by a very patient person.
+
+"Each region," he said, "has its own sub-counter for likes on each post. Region-east, region-west, region-pac. The displayed total is the sum. If two regions each increment their sub-counter by one, concurrently, they can't collide — the sub-counters are independent. When they replicate, the sum on each region catches up. The total is always eventually right, and never *loses* a like."
+
+"How does the client see it?"
+
+"The client sees the sum. Which is always a non-decreasing number as replication catches up. So the like count can briefly show as low in one region, but only ever climbs. Never loses a like, never goes down."
+
+It was a **G-Counter CRDT**. Jordan had been on Chirp for twenty days and had just explained the most interesting data structure in the architecture.
+
+## The OR-Set, for mutes
+
+The mute case was uglier. Jordan had thought about it longer.
+
+"Observed-Remove Set. Every mute action gets a unique tag — user-id plus operation timestamp plus a nonce. The set stores *user A muted at tag T1*, *user A muted at tag T2* if they muted twice. An unmute removes only the tags it has observed. So concurrent add and remove of the same user, in different regions — the add has a tag that the remove hasn't seen yet. Result: the user stays muted."
+
+"That's the safer default," Sana said.
+
+"That's the safer default. The user explicitly muted. If there's a race, we keep them muted. A false-mute is a worse user experience than a false-unmute, and the product team agreed."
+
+The [CRDTs topic](/topic/crdts) covers the full family. Chirp used two of them. Most of their data didn't need any — posts and follows and timestamps resolved themselves. Jordan's week-long audit had paid for itself.
+
+## The first cross-region incident, which taught Maya something
+
+Three weeks after the launch, at 2:14 PM Sydney time, a transit link between AWS us-east-1 and ap-southeast-2 degraded. Replication lag between the regions climbed from the usual 400 milliseconds to twelve seconds. The alert fired. Sana was on call.
+
+Maya watched the Slack channel from her desk. For the first ninety seconds she thought, instinctively, *this is bad.* Twelve seconds of lag. Posts written in Sydney might take twelve seconds to appear in the US. A user chatting across the Pacific would have a weird, laggy conversation.
+
+Then she realized: nothing was down. Sydney users could post. US users could post. Each region served its own users at local latency, and replication would catch up when the link healed. The lag was a seam, not a wound.
+
+Sana posted in the channel: *12s replication lag, not customer-affecting. Standing by. AWS says ETA 20 min.*
+
+The link healed in seventeen minutes. Jordan, who had stayed late to watch, confirmed that both CRDTs had resolved cleanly — the G-Counter had summed correctly, the OR-Set had reconciled with zero conflicts to investigate. There was nothing to fix. The architecture had absorbed the problem.
+
+Maya thought about her Post-it. *If this fails, what fails with it?* The honest answer was now different from what it had been six months ago. If a region went down, the other two kept serving. If a link went down, each region served its users locally. Nothing was *fine* about a cross-region partition — but nothing was *down*, either. The difference between those two words was the whole year of work.
+
+## The topics that fixed this
+
+- **[Multi-region active-active](/topic/multi-region-active-active)** — the full architecture, the GeoDNS routing, and the failure modes.
+- **[CRDTs](/topic/crdts)** — the data structures that make eventual consistency correct, including Jordan's two.
+- **[Consistency models](/topic/consistency-models)** — the vocabulary for arguing per-surface about what *correct* means.
+
+**What broke next**: the analytics team wanted answers to questions Postgres couldn't give them, and six downstream systems wanted to react to every post, and the post-write path had quietly grown to 180ms.

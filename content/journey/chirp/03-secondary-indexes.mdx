@@ -1,0 +1,77 @@
+---
+slug: secondary-indexes
+journey: chirp
+part: 3
+title: How the right index turned an 800ms timeline into 40ms
+chirpMoment: Month 3, 25K users. Power users following 500 accounts see timeline loads that take almost a second. Everyone else is fine. The query plan is damning.
+topic: secondary-indexes
+topics: [secondary-indexes]
+---
+
+The complaint arrived, with a certain amount of cosmic irony, on Twitter. A user named `@hex_mechanic` had posted: *love chirp but y does my feed take a full second to load lol*. Thirty-two likes. Six replies agreeing. Maya was eating cereal when she saw it. The spoon hovered somewhere near her mouth for longer than cereal required.
+
+**Month 3, Tuesday, 8:40 AM.** Twenty-five thousand users now. A number that had, one day in early November, stopped being astonishing and had started being a background fact. The box in Virginia had grown siblings. Cloudflare was serving the bundle. Nginx was caching the logged-out home page. All of yesterday's problems were, statistically, fixed.
+
+And `@hex_mechanic`'s feed took almost a second to load.
+
+Maya opened her terminal and SSHed into the primary and turned on `log_min_duration_statement = 500`. She stirred her cereal. She waited. The log filled up almost immediately, and almost all of the slow queries were the same query, and almost all of them belonged to a small handful of users.
+
+She pulled `@hex_mechanic`'s profile. He followed five hundred and twelve accounts. He was a power user in the way that power users often are: he followed almost everyone who had ever said something interesting to him. Chirp loved him. Chirp was now making him wait eight hundred and twelve milliseconds for his timeline.
+
+She ran `EXPLAIN ANALYZE` on his timeline query. She watched Postgres explain itself with the flat, unembarrassed honesty of a well-designed tool.
+
+```
+Seq Scan on posts  (cost=0.00..18942.19 rows=24781 width=72)
+  Filter: (author_id = ANY (ARRAY[...512 user ids...]))
+Planning Time: 0.481 ms
+Execution Time: 812.334 ms
+```
+
+A sequential scan. Over two million posts. For every timeline load, for every power user, Postgres was walking through two million rows and, for each one, checking whether its `author_id` was in a list of five hundred and twelve. Two million comparisons. Eight hundred milliseconds. She sat back in her chair.
+
+It was the kind of problem that made her feel briefly like a bad engineer, and then, after the feeling passed, like someone who had been given a very simple gift.
+
+She uncapped the marker. On the whiteboard, under the architecture, she drew a small table of letters — `author_id`, `created_at` — and a pair of pointers. She was drawing a B-tree. She was drawing it in the wrong direction, with the leaves at the top, because she always did, which Lin had once pointed out and Maya had decided, uncharitably, that Lin was wrong.
+
+The index she wanted was obvious. Order it by `author_id` first, then by `created_at` descending, so Postgres could seek to each author in O(log n) and then walk the first few `created_at` entries in order. Five hundred and twelve tree walks instead of one sequential scan of two million rows. The cost model would make the choice. She didn't even have to force it.
+
+```sql
+CREATE INDEX idx_posts_author_created
+  ON posts(author_id, created_at DESC);
+```
+
+She ran it in off-hours. Postgres took eleven minutes and created the index. She did not drop her existing single-column index on `author_id` yet, because she wanted to compare query plans before she did.
+
+**Wednesday, 7:20 AM.** She re-ran `EXPLAIN ANALYZE` on `@hex_mechanic`'s query. The plan had changed. The sequential scan was gone. In its place was a `Bitmap Index Scan` on the new compound index, feeding a `Bitmap Heap Scan`, feeding a `Sort`. Planning time, 0.3 milliseconds. Execution time, 42.1.
+
+Forty-two.
+
+She stared at the number for a long moment and then did the thing she'd been waiting to do, which was to open Chirp as `@hex_mechanic`'s timeline and feel it. The timeline arrived instantly. No perceptible wait. She refreshed. Instant. She refreshed again. Instant.
+
+She posted, from the Chirp staff account, *fixed, friend — enjoy your feed*. `@hex_mechanic` replied with a confetti emoji within ninety seconds. Maya, who had spent the last two months avoiding her own app's replies out of a reasonable fear, allowed herself to smile at the ceiling.
+
+**Thursday.** The problem that had been hiding behind the sequential scan surfaced the moment the sequential scan went away. She noticed it when she loaded her own timeline with the Chrome network tab open. Twenty posts. Twenty-one HTTP-shaped things in the database log. The timeline query, and then one query per post for the author's profile.
+
+The classic one. The N+1. The thing every ORM tutorial warned about and every product under pressure quietly introduced anyway.
+
+She had introduced it, in her own defense, back in month one, when a profile fetch was two milliseconds and twenty of them were forty milliseconds total and it had, briefly, not mattered. It mattered now. It had, in fact, been quietly costing her forty milliseconds per timeline load for the last ten weeks.
+
+She refactored the timeline endpoint to collect all the author IDs after the first query and fetch all the profiles in a single `WHERE id IN (...)`. Twenty posts was now two queries. The forty milliseconds disappeared.
+
+She stood at the whiteboard that evening and thought about how many times, in the last three months, the right answer to a performance problem had been *read the query plan*. Not *add Redis*. Not *shard*. Not *rewrite in Rust*. The right answer had been to ask Postgres, politely and with proper syntax, to tell her what it was doing, and then, almost without exception, to give it one more index.
+
+She wrote, on a corner of the whiteboard, in pen, *read the plan first*. And then underneath it, in smaller letters, *most prod apps don't run out of Postgres before year two*.
+
+**Friday.** A small, ugly thought. She had, in three months, scaled Chirp from fifty users to twenty-five thousand on top of a single Postgres primary, one `nginx`, a CDN, and a VPS whose root password she was reasonably sure she had written on a Post-it and stuck under her monitor. The system was fast. The system was also entirely in her head. If she got hit by a bus — the standard founder mortality metaphor — Chirp would go down the next time a certificate needed to renew.
+
+She had, two weeks ago, finally posted a job ad. *Co-founder engineer, remote ok, must be good at Postgres and good at telling me when I'm wrong*. She had three replies. The one she kept re-reading was from someone named Priya Shah, who had attached a one-page document titled *things I'd ask before touching your schema*, which included a question Maya had not thought to answer, which was *when was the last time you took a backup?*
+
+She had scheduled a call for Monday.
+
+She saved `@hex_mechanic`'s reply — the confetti emoji — in the notes app, in a document labeled *reasons to keep going*.
+
+## The topic that fixed this
+
+- **[Secondary indexes](/topic/secondary-indexes)** — compound indexes, column order, when indexes help vs when they slow writes down.
+
+**What broke next**: 100K users. The timeline query was fast now, but writes were starting to amplify.

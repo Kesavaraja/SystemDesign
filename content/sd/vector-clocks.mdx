@@ -1,0 +1,84 @@
+---
+slug: vector-clocks
+title: Vector Clocks
+level: SD
+difficulty: Expert
+tags: [distributed, causality, versioning]
+prerequisites: [cap-theorem]
+summary: Wall clocks lie in distributed systems. Vector clocks give you a partial order over events — enough to tell concurrent updates from causally-ordered ones, without needing synchronized time.
+nextLevel:
+  - quorum-math
+  - consistency-models
+---
+
+## The problem with timestamps
+
+In one process, time is simple — a monotonic counter. Across many processes, wall clocks drift; NTP corrects by seconds; a VM might jump an hour forward during migration. Comparing timestamps across nodes gives wrong answers.
+
+Say two nodes both update user `alice.email`:
+- Node A at wall-time 12:00:00.100 says `email = "a@x.com"`.
+- Node B at wall-time 12:00:00.095 says `email = "b@y.com"`.
+
+Is B older? Only if B's clock is right. Maybe B's clock drifted ahead and the update really happened at 12:00:00.050. You cannot tell from wall-clock alone.
+
+## The vector clock
+
+Each node maintains a vector: `[count_A, count_B, count_C]`. On a local event, bump its own counter. On a message send, attach the current vector. On receive, take the element-wise maximum, then bump your own counter.
+
+```
+A: [1,0,0] → local event → [2,0,0]
+A: [2,0,0] → send to B
+B: receives [2,0,0]; had [0,1,0]
+B: [max(2,0), max(0,1), max(0,0)] = [2,1,0] → bump own = [2,2,0]
+```
+
+## Comparing clocks
+
+Given two vectors `V1`, `V2`:
+
+- **`V1 < V2`** (V1 happened-before V2) if **every** component of V1 is `≤` V2 and at least one is strictly less.
+- **`V1 > V2`** symmetrically.
+- **`V1 || V2`** (concurrent) if neither is `≤` the other.
+
+Concurrent = the events happened without either knowing about the other. This is the signal you cannot get from wall clocks.
+
+## What concurrency means for your data
+
+If two versions are concurrent, there was a write conflict. Options:
+
+1. **Last-writer-wins (LWW).** Pick by wall-clock — loses data by definition.
+2. **Return both versions to the client.** Dynamo does this; the client reconciles. Shopping-cart "union of items" is the canonical example.
+3. **CRDT.** Pick a merge function designed to converge regardless of order. Counters, sets, text — each has its own CRDT.
+4. **Serialize via consensus.** Route conflicting writes through a leader; concurrency becomes impossible but latency goes up.
+
+## Vector clocks don't scale forever
+
+The vector grows with the number of writers. For a system with 1000 nodes, every record carries a 1000-entry vector. Fixes:
+
+- **Prune zero entries.** Don't store nodes that never wrote.
+- **Session-based pruning.** For a client-facing key, only the nodes that recently wrote get entries; GC old ones.
+- **Dotted version vectors.** A refinement that shrinks the vector for client-centric use cases (Riak uses these).
+- **Hybrid logical clocks (HLC).** Combine physical time with a logical counter. Cockroach, Mongo use HLC — practical compromise.
+
+<ProsCons
+  pros={[
+    "Correctly detects concurrent writes without synchronized clocks.",
+    "Mathematically sound partial-order semantics — provable guarantees, not heuristics.",
+    "Enables write-no-master architectures (Dynamo, Riak) with correct conflict handling.",
+    "Can be pruned per-client or per-session to stay compact in practice.",
+  ]}
+  cons={[
+    "Grows with the number of writers — a naive implementation gets large fast.",
+    "Comparison is O(N) in the vector length — worth caching comparison results.",
+    "Still doesn't tell you *which* concurrent version to keep — you need a merge strategy.",
+    "Developer-facing complexity: 'the system returned two values for one key' is confusing.",
+  ]}
+  realWorld="Amazon's 2007 Dynamo paper introduced vector clocks to real-world distributed data stores — and Riak, Voldemort, and Cassandra (originally) all followed. Amazon's shopping cart used vector clocks + union merge: adds and deletes from concurrent sessions all preserved, which is why 'items you deleted come back' is a classic Dynamo-era bug. Most modern systems moved to HLCs (CockroachDB, YugaByte, Mongo) — simpler, still correct for most purposes."
+/>
+
+## Interview pitfalls
+
+- Comparing wall-clock timestamps across nodes and expecting correctness.
+- Thinking vector clocks give total order. They give *partial* order — concurrent events are deliberately incomparable.
+- Treating concurrency as an error. It's a signal; it needs a merge policy.
+- Not noting the pruning problem. In production, vector clocks without pruning blow up.

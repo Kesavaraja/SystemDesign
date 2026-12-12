@@ -1,0 +1,128 @@
+---
+slug: consistent-hashing
+title: Consistent Hashing
+level: LLD
+difficulty: Intermediate
+tags: [partitioning, distributed, data-structures]
+prerequisites: [sharding-strategies]
+summary: Place keys on a ring so adding or removing a node moves only 1/N of the data. The data-structure trick that makes elastic sharding possible.
+nextLevel:
+  - hot-key-mitigation
+  - quorum-math
+---
+
+## Why it exists
+
+Naive sharding uses `hash(key) mod N`. When `N` changes (node added, node died), the mod result changes for almost every key — nearly all data has to move. At 100 TB across 10 nodes, adding one node means moving ~91% of the data. Not a strategy.
+
+Consistent hashing: map nodes *and* keys to positions on a ring (0 to 2³²−1). A key goes to the first node clockwise from its hash position. Add a node → only keys between it and its predecessor move. Expected moved: `1/N` of the data.
+
+## The ring
+
+```
+                     0
+              ┌──────┴──────┐
+         K1──►│             │◄──N1  (positions 0 to 2^32-1
+              │             │        on a circle)
+              │             │
+          N3  │             │  K2
+              │             │
+              │     ring    │  N2
+              │             │
+              │             │
+              └─────────────┘
+                     │
+                    K3
+```
+
+- Each node hashes to a position on the ring.
+- Each key hashes to a position on the ring.
+- A key is owned by the next node clockwise.
+
+## The virtual-nodes fix
+
+With just 3 physical nodes at 3 ring positions, the data distribution is lumpy — one node might own 60% of the ring arc. Fix: each physical node claims **many virtual positions** (typically 100–500). The arcs average out.
+
+```ts
+class ConsistentHashRing<T> {
+  private ring = new Map<number, T>()       // position → node
+  private sorted: number[] = []              // sorted positions
+
+  constructor(private vnodesPerNode = 150) {}
+
+  addNode(node: T, id: string) {
+    for (let i = 0; i < this.vnodesPerNode; i++) {
+      const pos = hash(`${id}#${i}`) >>> 0
+      this.ring.set(pos, node)
+    }
+    this.sorted = [...this.ring.keys()].sort((a, b) => a - b)
+  }
+
+  getNode(key: string): T {
+    const h = hash(key) >>> 0
+    // binary search for first position >= h
+    const idx = lowerBound(this.sorted, h) % this.sorted.length
+    return this.ring.get(this.sorted[idx])!
+  }
+}
+```
+
+Lookup is `O(log V)` where `V` = total virtual nodes. For 1000 nodes × 150 vnodes = 150k positions, that's an 18-step binary search. Microseconds.
+
+## The replication story
+
+Each key is stored on the next `K` nodes clockwise (not just 1). That gives you `K` replicas with no extra coordination — the ring itself is the replica set. Dynamo, Cassandra, Riak all use this.
+
+Pair with [quorum math](/topic/quorum-math): `R + W > K` across those `K` replicas gives you read-your-writes.
+
+## Rendezvous hashing — the simpler cousin
+
+Also called **highest random weight (HRW)**. For each key, compute `hash(key, node_id)` for every node; pick the node with the highest hash.
+
+```ts
+function pick(key: string, nodes: string[]): string {
+  let best = nodes[0], bestH = hash(key, best)
+  for (const n of nodes.slice(1)) {
+    const h = hash(key, n)
+    if (h > bestH) { best = n; bestH = h }
+  }
+  return best
+}
+```
+
+`O(N)` per lookup vs consistent-hash's `O(log V)`, but:
+- No virtual nodes needed — distribution is naturally uniform.
+- Adding/removing a node still only moves `1/N` of data (same property as consistent hashing).
+- Simpler to implement, debug, reason about.
+
+Pick rendezvous for `N < 1000`. Pick consistent-hash for serious scale or when the lookup is on the hot path.
+
+## Where consistent hashing shows up
+
+- **Dynamo-style databases.** Cassandra, DynamoDB, Riak — each ring is the data placement.
+- **Memcached clients.** `ketama` — the OG consistent-hash library, ~2007.
+- **Load balancers.** Envoy's `ring_hash` LB routes requests to backends by consistent-hash of a session key. Sticky routing without session storage.
+- **CDNs.** Picking which edge server caches which URL — consistent hash so adding an edge moves minimal content.
+
+<ProsCons
+  pros={[
+    "Elastic: add or remove a node and only ~1/N of data moves.",
+    "Deterministic: every client computes the same assignment with no coordination.",
+    "O(log V) lookup with a sorted array of virtual positions.",
+    "Pairs naturally with replication — next K nodes = replica set.",
+  ]}
+  cons={[
+    "Still needs virtual nodes to get even distribution — adds complexity vs. rendezvous hashing.",
+    "Doesn't help with hot keys — a viral key still lives on one node.",
+    "Weight changes (node with 2× capacity) require more vnodes, which skews lookups.",
+    "Clients must agree on the ring; stale ring state causes misrouting during membership changes.",
+  ]}
+  realWorld="Amazon's 2007 Dynamo paper introduced consistent hashing to the distributed-systems canon; ~every KV store since copies the pattern. Discord's message store (Cassandra, ~1T messages) uses the ring to shard by channel. Envoy's `ring_hash` load-balancer ships in every Istio mesh — one of the most-run consistent-hash implementations on earth."
+/>
+
+## Interview pitfalls
+
+- Forgetting virtual nodes. Without them, 3 nodes = 3 ring positions = terrible distribution.
+- Assuming it solves hot keys. It doesn't — all requests for a hot key still go to one node. See [hot-key mitigation](/topic/hot-key-mitigation).
+- Confusing with hash-mod. Consistent hashing *includes* a hash, but the mod step is the problem it solves.
+- Not knowing rendezvous hashing exists. In small-N systems it's simpler and avoids vnode tuning.

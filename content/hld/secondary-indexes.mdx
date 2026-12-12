@@ -1,0 +1,158 @@
+---
+slug: secondary-indexes
+title: Secondary Indexes — Local vs Global
+level: HLD
+difficulty: Beginner
+tags: [databases, indexing, sharding]
+prerequisites: [sharding-strategies]
+summary: An index on a non-key column. In a sharded system, you choose between fast writes + slow queries (local) and fast queries + consistency pain (global). No free lunch.
+nextLevel:
+  - sharding-strategies
+  - materialized-views
+---
+
+## Primary vs secondary
+
+- **Primary index**: on the partition key. Lookup by key → single shard.
+- **Secondary index**: on any other column. Lookup by email, status, category — the whole point of indexes.
+
+In a single DB (Postgres, MySQL), secondary indexes are fast and transactional. In a sharded DB (DynamoDB, Cassandra, Vitess), secondary indexes force a choice.
+
+## Local secondary index (LSI)
+
+Each shard maintains its own index for its data.
+
+```
+Shard 1 data: users where hash(user_id) % 4 == 0
+Shard 1 LSI on email: email → user_id, but only for users on shard 1
+
+Shard 2 data: users where hash(user_id) % 4 == 1
+Shard 2 LSI on email: email → user_id, but only for users on shard 2
+...
+```
+
+Query `WHERE email = 'x@y.com'`:
+- You don't know which shard owns this user.
+- Fan-out: query every shard's local index.
+- N shards = N queries + merge.
+
+**Pros**: writes are cheap (one index update, co-located with data). Transactional per shard.
+**Cons**: reads are scatter-gather. N shards = N× read cost. Doesn't scale past ~100 shards.
+
+**Fits**: queries that already know the partition key AND want a sub-filter (`WHERE user_id = 42 AND status = 'active'` — hit one shard).
+
+## Global secondary index (GSI)
+
+A completely separate sharded table, keyed by the index column.
+
+```
+Primary table: sharded by user_id
+Primary data: (user_id, email, status, ...)
+
+GSI on email: sharded by hash(email)
+GSI data: (email, user_id) — maps email to user_id
+```
+
+Query `WHERE email = 'x@y.com'`:
+- Hash email → go to the GSI shard that owns it.
+- Get user_id back.
+- Hash user_id → go to the primary table shard.
+- Fetch the row.
+
+Two lookups, both O(1). Reads are fast.
+
+**Pros**: fast queries by non-key attribute. Doesn't depend on number of shards.
+**Cons**: writes amplified — every primary write triggers an update to every GSI. GSI is a separate table that must stay in sync. Usually eventually consistent with the primary.
+
+**Fits**: query-by-non-key patterns (login by email, lookup by SKU) at scale.
+
+## Comparison
+
+| | Local Secondary Index | Global Secondary Index |
+|---|---|---|
+| Read cost | O(N shards) | O(1) + O(1) |
+| Write cost | O(1) extra per shard | O(number of GSIs) |
+| Consistency | Transactional with primary | Usually eventual |
+| Storage | ~same as primary | Separate sharded table |
+| Query must know | Nothing (fan-out) | The index column |
+| Works when | Few shards or key-included queries | Any shard count, query-by-non-key |
+
+## The eventual-consistency footgun
+
+GSIs are almost always async-updated. Write to primary table → GSI updated moments later.
+
+**Consequence**: write a user, immediately query by the GSI, get nothing. For hundreds of milliseconds, the index doesn't know. This surprises every team eventually.
+
+Fixes:
+- Read from primary immediately after write (rare — you often write and query in the same request).
+- Accept and design around it (e.g., optimistic UI).
+- Synchronous GSI maintenance (expensive, limited database support).
+
+Dynamo-style databases are explicit: "GSIs are eventually consistent, deal with it."
+
+## The hot-partition problem on GSIs
+
+If 90% of queries hit the GSI by a value that's heavily skewed (e.g., all users with `status = 'pending'`), the GSI partition for that value is hot.
+
+Mitigations:
+- Choose GSI partition key with higher cardinality.
+- Combine columns: `status#created_date` instead of just `status` — spreads the hotspot.
+- Don't GSI on low-cardinality attributes (boolean fields, enums with 5 values).
+
+See [hot-key mitigation](/topic/hot-key-mitigation) — the same patterns apply to index partitions.
+
+## Covering indexes
+
+A query `SELECT email, user_id WHERE email = 'x@y.com'` can be served entirely from the email index (both columns are there). No lookup to the primary needed.
+
+Covering indexes dramatically speed up common queries. GSIs can project additional attributes to cover common queries — at the cost of storage (data is stored twice).
+
+DynamoDB: you choose projection — `KEYS_ONLY`, `INCLUDE (specific attrs)`, or `ALL`. Each tradeoff: storage vs query speed.
+
+## Alternatives to secondary indexes at scale
+
+Sometimes the right answer is "don't use a secondary index."
+
+- **Denormalization**: store the same data two ways. `users_by_id` and `users_by_email`. Two tables, two writes, O(1) lookups either way.
+- **Materialized views**: see [materialized views](/topic/materialized-views). Precompute common query shapes.
+- **External search**: push the data to Elasticsearch. Full-text, faceted, flexible queries. More latency, way more capability.
+- **Caches** for specific lookups: `email → user_id` cache in Redis for login flow.
+
+Denormalization is what Cassandra teams eventually end up doing — the LSI/GSI machinery isn't enough for complex query patterns.
+
+## Multi-attribute secondary indexes
+
+Secondary indexes often combine columns:
+- `(status, created_at)` — range scan on recent pending orders.
+- `(tenant_id, status)` — all active items for one tenant.
+- `(region, user_id)` — users in one region.
+
+The **order of columns** in a compound index matters:
+- Leading column is used for equality or range.
+- Subsequent columns filter within the range.
+- A query that skips the leading column can't use the index.
+
+Same math as any B-tree compound index (Postgres, MySQL).
+
+<ProsCons
+  pros={[
+    "Secondary indexes make non-key queries practical in sharded systems.",
+    "GSIs scale independently of the primary — can shard the index differently.",
+    "Covering projections avoid the double-lookup for common queries.",
+    "LSIs give transactional consistency per shard for intra-shard queries.",
+  ]}
+  cons={[
+    "GSIs are usually eventually consistent — a real correctness constraint.",
+    "LSIs scatter-gather across all shards, doesn't scale past ~100.",
+    "Every secondary index multiplies write amplification.",
+    "Hot-partition problems apply to indexes, often worse than primary tables.",
+  ]}
+  realWorld="DynamoDB formalized the LSI/GSI vocabulary; its docs are the standard reference. Cassandra originally had anemic secondary indexes (LSIs only); since 4.x added SAI (storage-attached indexes) that are more like GSIs. Vitess (YouTube's sharded MySQL) has 'lookup vindexes' that behave like GSIs. In single-node Postgres/MySQL, these distinctions collapse — all indexes are transactional and local. The distinction matters once you shard."
+/>
+
+## Interview pitfalls
+
+- Treating secondary indexes as 'just add them.' Costs real write amplification at scale.
+- Not knowing LSI vs GSI. 'Secondary index' without qualification is ambiguous in sharded systems.
+- Missing eventual consistency. Writing then immediately querying by GSI returns stale.
+- Low-cardinality GSI column. Hot partition forever.

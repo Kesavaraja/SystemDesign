@@ -1,0 +1,138 @@
+---
+slug: auto-scaling
+title: Auto-Scaling Patterns
+level: HLD
+difficulty: Intermediate
+tags: [capacity, elasticity, cost]
+prerequisites: [load-balancing]
+summary: Scale out when busy, scale in when idle. Easy to describe, subtly wrong in a dozen ways. Metric choice, cooldowns, warm pools, and the cost model determine whether auto-scaling helps or hurts.
+nextLevel:
+  - load-balancing
+  - deployment-strategies
+---
+
+## The three dimensions
+
+- **Horizontal (scale out/in)**: more/fewer instances of the same size. The default. Elastic, limited by stateless design.
+- **Vertical (scale up/down)**: bigger/smaller instances. Simpler but has downtime (restart on resize). Limited by instance catalog.
+- **Scheduled**: scale on cron (every weekday 9 am, add capacity). Good for predictable patterns; useless for spikes.
+
+Most modern systems do horizontal + scheduled. Vertical only when horizontal is impossible (stateful database primary).
+
+## The five signals
+
+What triggers a scale decision?
+
+1. **CPU utilization**. The default. Simple, often misleading — a service can be latency-bound on a dependency while CPU is idle.
+2. **Memory**. Needed for memory-bound workloads (caches, in-memory DBs). Hard to scale back in — memory grows slowly, shrinks reluctantly.
+3. **Request rate (QPS)**. More direct; needs per-instance capacity estimate.
+4. **Queue depth / backlog**. For async workloads. Classic Kafka-consumer-lag-based scaling.
+5. **Custom (p99 latency, concurrency)**. The most faithful signal; hardest to configure.
+
+A well-tuned system scales on queue depth (for async) or p99 latency / Little's-Law-derived concurrency (for sync).
+
+## The lag — why auto-scaling isn't instant
+
+```
+    Traffic spike
+       │
+       ▼  (CloudWatch measures CPU for 1 min)
+    Metric reported  (+60s)
+       │
+       ▼  (HPA evaluates every 15s)
+    Scale decision  (+75s)
+       │
+       ▼  (new pod scheduled, image pull, boot)
+    Pod ready  (+180s)
+       │
+       ▼  (readiness check passes, LB routes traffic)
+    Pod serving  (+210s)
+```
+
+So a traffic spike takes ~3-4 minutes to fully absorb. If your spike is 30 seconds long, auto-scaling doesn't help — it's too late.
+
+Mitigations:
+- **Over-provision baseline** (run at 50% average, not 80%).
+- **Warm pools**: pre-booted, drained instances ready to accept traffic in seconds.
+- **Predictive scaling**: ML on past patterns; scale before the spike arrives.
+- **Request-level load shedding** during the gap (see [backpressure](/topic/backpressure)).
+
+## Cooldowns and scale-in dampening
+
+Aggressive scaling creates oscillation:
+- Spike → scale out 10× → metric drops below threshold → scale in → metric spikes again → scale out → ...
+
+Fix: **cooldowns**. After a scale event, wait N seconds before another. Typical: 60s scale-out cooldown, 300s scale-in cooldown (asymmetric — slow to remove capacity).
+
+Scale-in is riskier than scale-out:
+- Scale-out: worst case, you waste money.
+- Scale-in: worst case, you can't handle the next spike and have a mini-outage.
+
+Bias conservative on scale-in.
+
+## Stateless vs stateful
+
+- **Stateless services**: trivial to scale horizontally. No session on the instance (see [session management](/topic/session-management)).
+- **Stateful services**: harder. Each instance holds data (DB replica, cache node). Adding/removing requires rebalance.
+- **Partially stateful** (WebSocket servers holding connections): mixed. Adding capacity is fine; removing requires draining active connections.
+
+Stateless-first design is why auto-scaling works at all.
+
+## Autoscaling databases
+
+- **Read replicas**: usually straightforward. Add replicas behind a load balancer; they serve read traffic.
+- **Writes**: scale vertically (bigger instance) or shard (horizontal). Neither is auto-scaled in practice; both require planning.
+- **Serverless DBs** (Aurora Serverless, DynamoDB on-demand): the provider auto-scales for you. Cost unpredictability is the tradeoff.
+
+## Kubernetes auto-scaling
+
+Three layers:
+
+- **Horizontal Pod Autoscaler (HPA)**: adjusts replica count based on CPU/memory/custom metrics. Default; most common.
+- **Vertical Pod Autoscaler (VPA)**: adjusts pod resource requests/limits. Restarts pods to apply. Useful for right-sizing, not elastic scaling.
+- **Cluster Autoscaler**: adjusts node count. Adds VMs when pods can't fit. Has its own lag (minutes).
+
+HPA + Cluster Autoscaler = full stack. If a scale-out needs more nodes, the chain takes 4-5 minutes.
+
+KEDA (Kubernetes Event-Driven Autoscaling) extends HPA with custom source scaling — Kafka lag, Azure Service Bus length, cron schedules.
+
+## Cost model
+
+Auto-scaling is often sold as "pay only for what you use." Reality:
+
+- **On-demand pricing** is 3-4× the cost of reserved. If you run 24/7, reservations are cheaper even with some over-provisioning.
+- **Spot/preemptible** is 1/3 the on-demand price but can be revoked in 30-120s. Good for stateless batch, bad for user-facing.
+- **Mixed fleet**: baseline on reserved, elastic on on-demand, batch on spot. The cost-optimal shape at scale.
+
+Auto-scaling without a cost model turns into surprise AWS bills. Alert on cost deltas, not just infra metrics.
+
+## Common bugs
+
+- **Metric chosen wrong**: CPU-based scaling for an IO-bound service never triggers; service falls over at 20% CPU.
+- **Max replicas too low**: scales out to the ceiling, then stops. Spike continues; users see errors. Set it high enough to matter.
+- **Scale-in too aggressive**: oscillation. Cooldowns prevent this.
+- **Cold start too slow**: new instance takes 5 min to warm up; traffic hits it before caches are warm; latency spikes.
+- **Downstream can't scale**: app scales from 10 to 100 pods; DB connection pool saturates. Scale is end-to-end.
+
+<ProsCons
+  pros={[
+    "Right-size compute to actual demand — major cost win for variable workloads.",
+    "Survives traffic spikes without pre-provisioning for peak.",
+    "Kubernetes HPA + Cluster Autoscaler makes elastic infra accessible without custom ops.",
+    "Pairs with [deployment strategies](/topic/deployment-strategies) for gradual rollouts that respect current load.",
+  ]}
+  cons={[
+    "Scale-out lag (3-5 min) means short spikes aren't absorbed by auto-scaling alone.",
+    "Picking the metric matters more than picking the tool; CPU is often wrong.",
+    "Scale-in can oscillate; asymmetric cooldowns required.",
+    "Downstream dependencies (DB, cache, downstream services) are the bottleneck — scaling the front doesn't scale the back.",
+  ]}
+  realWorld="Netflix pioneered the 'always have warm capacity' pattern — predictive scaling + warm pools because reactive wasn't fast enough for their spikes. AWS re:Invent keynotes are case studies: Lambda cold-start optimization, Fargate warm pools, Aurora Serverless v2's sub-minute scaling. KEDA extends K8s HPA to scale on Kafka lag, Azure queue depth, Prometheus metrics — the go-to for custom-metric scaling in production K8s."
+/>
+
+## Interview pitfalls
+
+- 'Auto-scale on CPU.' Which CPU? What threshold? What cooldown?
+- Treating auto-scaling as instant. 3-5 min lag means it's not the answer for burst traffic.
+- Ignoring downstream. App scales; DB doesn't; outage.
+- No cost model. 'We'll scale as needed' becomes a surprise bill in month 2.

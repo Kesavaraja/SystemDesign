@@ -1,0 +1,210 @@
+---
+slug: concurrent-hash-map
+title: Concurrent Hash Map
+level: LLD
+difficulty: Expert
+tags: [concurrency, data-structures, locking]
+prerequisites: [thread-pool]
+summary: Hash map that many threads read and write safely. The design space between "one lock around everything" and "lock-free bucket-level coordination" is wide. Java's ConcurrentHashMap is the canonical study — three generations of design evolution.
+nextLevel:
+  - thread-pool
+  - distributed-lock
+---
+
+## Why not just add a lock?
+
+```ts
+class LockedMap<K, V> {
+  private map = new Map<K, V>()
+  private mutex = new Mutex()
+  async get(k: K): Promise<V | undefined> {
+    return this.mutex.run(() => this.map.get(k))
+  }
+  async set(k: K, v: V): Promise<void> {
+    return this.mutex.run(() => this.map.set(k, v))
+  }
+}
+```
+
+Works. Serializes all operations through one mutex. 16 threads doing lookups = 15 threads blocked at any moment.
+
+Concurrent hash maps allow many operations in parallel — the whole point of using threads.
+
+## Strategy 1: Lock striping
+
+Divide buckets into N stripes, one lock per stripe. A thread touching stripe `hash(k) % N` only contends with others on the same stripe.
+
+```ts
+class StripedMap<K, V> {
+  private stripes: { map: Map<K, V>; lock: Mutex }[]
+
+  constructor(numStripes = 16) {
+    this.stripes = Array.from({length: numStripes}, () => ({
+      map: new Map<K, V>(),
+      lock: new Mutex(),
+    }))
+  }
+
+  private stripeFor(k: K) {
+    return this.stripes[hash(k) % this.stripes.length]
+  }
+
+  async get(k: K): Promise<V | undefined> {
+    const s = this.stripeFor(k)
+    return s.lock.run(() => s.map.get(k))
+  }
+
+  async set(k: K, v: V): Promise<void> {
+    const s = this.stripeFor(k)
+    return s.lock.run(() => s.map.set(k, v))
+  }
+}
+```
+
+With 16 stripes, 16 threads working on different keys can proceed in parallel. Only threads colliding on the same stripe serialize.
+
+Java's `ConcurrentHashMap` pre-1.8 used this with 16 stripes.
+
+## Strategy 2: Per-bucket locking
+
+Instead of N fixed stripes, one lock per bucket. Fine-grained but many locks.
+
+- **Pros**: contention only between threads touching the same key's bucket.
+- **Cons**: lock overhead per bucket; resizing is complex.
+
+Java's `ConcurrentHashMap` 1.8+ moved toward per-bucket synchronization using CAS on bucket heads.
+
+## Strategy 3: Lock-free (CAS-based)
+
+No locks. Use compare-and-swap on bucket pointers. Writers retry on conflict.
+
+```
+insert(k, v):
+  bucket = buckets[hash(k)]
+  loop:
+    head = bucket.load()
+    new_node = Node(k, v, next=head)
+    if bucket.cas(head, new_node):  // atomic compare-and-swap
+      return
+    // CAS failed; another thread inserted; retry
+```
+
+- **Pros**: no thread ever blocks. No priority inversion. No deadlock.
+- **Cons**: higher memory overhead (atomic wrappers). ABA problem. Complex to reason about.
+
+Used in Java's `ConcurrentHashMap` 1.8+ for simple bucket inserts, Rust's `DashMap`, Go's `sync.Map`.
+
+## The read path
+
+Reads can often be lock-free:
+
+```
+get(k):
+  bucket = buckets[hash(k)]
+  node = bucket.load_atomic()
+  while node != null:
+    if node.key == k: return node.value
+    node = node.next.load_atomic()
+  return undefined
+```
+
+Volatile/atomic reads of node pointers. Immutable key/value fields. No lock, no CAS — just an atomic load per pointer.
+
+This is why reads are 10-100× faster than writes in good concurrent maps.
+
+## Resize — the hard part
+
+A single-threaded resize is blocking. For a concurrent map:
+
+**Strategy A**: pause everyone, resize, resume. Simple, bad for latency.
+
+**Strategy B**: incremental resize. New (larger) table allocated. Each subsequent operation migrates one or a few entries from old to new. Eventually complete.
+
+**Strategy C**: cooperative resize. Every writer that encounters an "under-resize" bucket helps move a batch of entries. Spreads work; completes faster.
+
+Java's ConcurrentHashMap uses C. Writers detect the resize state and pitch in.
+
+## Iteration
+
+Iterating while others modify is inherently tricky. Options:
+
+- **Weakly consistent iterator**: sees a snapshot of some state; concurrent updates may or may not appear. Doesn't throw `ConcurrentModificationException`. Java's `ConcurrentHashMap` provides this.
+- **Snapshot iterator**: take a copy of the map at a point in time; iterate the copy. Expensive but consistent.
+- **Blocking iterator**: hold a global lock during iteration. Defeats the point.
+
+Weakly consistent is the usual choice.
+
+## Memory model concerns
+
+In Java / JVM, reads of object fields are not atomic by default. A thread might see a partially-constructed Node. The fix:
+
+- `volatile` fields for next pointers and value.
+- `final` for key — guaranteed visible after safe publication.
+
+In C++, use `std::atomic<T*>` for pointers that cross threads. `memory_order_acquire` on reads, `memory_order_release` on writes.
+
+In Rust, lock-free data structures use `Arc<AtomicPtr<T>>` with explicit memory ordering. Hard to get right; `crossbeam-epoch` or `DashMap` give safer wrappers.
+
+In Go, the memory model is subtle. Most people reach for `sync.RWMutex` or `sync.Map` and move on.
+
+## The ABA problem
+
+CAS loop:
+```
+A = ptr.load()
+... other threads modify: A→B→A ...
+ptr.cas(A, new_value)  // succeeds, but we're operating on stale assumption!
+```
+
+The pointer went A → B → A; our CAS thinks nothing changed. Problem when the "A" the second time around is a *recycled* A, not the original.
+
+Fixes:
+- **Hazard pointers**: a thread marks what it's about to access; memory can't be freed while marked.
+- **Epoch-based reclamation**: group deletions into epochs; free only when no thread is in that epoch.
+- **Tagged pointers**: store a counter in unused pointer bits; increment on every change.
+
+Lock-free data structures need one of these. It's the main reason "just use a lock" is often the pragmatic answer.
+
+## Comparison: Java ConcurrentHashMap, Go sync.Map, Rust DashMap
+
+| | Java CHM | Go sync.Map | Rust DashMap |
+|---|---|---|---|
+| Design | Per-bucket CAS + fine lock | Read-mostly + dirty map | Sharded (stripes) with RwLock |
+| Best for | General concurrent use | Rare writes, frequent reads | General concurrent use |
+| Reads | Lock-free | Lock-free (read map) | Read lock on stripe |
+| Writes | CAS or short lock | Lock on dirty map | Write lock on stripe |
+| Resize | Cooperative | Amortized promotion | Per-stripe |
+
+Different trade-offs. Benchmark for your workload.
+
+## When "just use a lock" is correct
+
+- **Read-mostly, low contention**: RWMutex + plain map wins on code complexity.
+- **Small map (fewer than 100 entries)**: lock overhead is negligible compared to per-entry work.
+- **Infrequent access**: no scalability pressure; readability wins.
+- **Within one data structure where concurrency is already bounded** (e.g., inside a lock-free queue's internal state).
+
+Concurrent hash maps are over-engineering for the easy cases. Reach for them when you've measured contention on a simple locked map.
+
+<ProsCons
+  pros={[
+    "Scales reads and writes near-linearly with cores when contention is distributed.",
+    "Lock-free reads give 10-100× speedup over globally-locked maps.",
+    "Per-bucket or per-stripe locking isolates contention to actual key collisions.",
+    "Weakly consistent iteration avoids global pauses.",
+  ]}
+  cons={[
+    "Significantly more complex than locked maps; bugs are subtle (memory ordering, ABA).",
+    "Resize is a hard engineering problem — most implementations have had bugs here.",
+    "Higher per-entry memory (atomic wrappers, extra pointers).",
+    "Easy to over-engineer: for low-contention, a plain locked map is fine.",
+  ]}
+  realWorld="Java's `ConcurrentHashMap` is the reference implementation studied in every concurrency book. Doug Lea rewrote it twice (pre-1.5, 1.5, 1.8) as the JVM memory model and hardware evolved. Rust's `DashMap` and `crossbeam` crates provide production-grade concurrent collections. Go's `sync.Map` is purpose-built for read-mostly workloads (its docs explicitly say so). Cliff Click's NonBlockingHashMap (pre-dates CHM 1.8) pioneered lock-free resize. In C++, `tbb::concurrent_hash_map` and `folly::ConcurrentHashMap` are the production libraries."
+/>
+
+## Interview pitfalls
+
+- 'Add a mutex.' Correct but not scalable; interviewer wants the design conversation.
+- Ignoring resize. Any good concurrent map handles live resize; mention how yours does.
+- Forgetting the memory model. Atomic/volatile matters; a standard HashMap wrapped in a lock is NOT the same as ConcurrentHashMap.
+- Reaching for lock-free prematurely. For most workloads, lock striping is the right balance.

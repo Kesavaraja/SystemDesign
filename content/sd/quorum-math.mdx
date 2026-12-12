@@ -1,0 +1,64 @@
+---
+slug: quorum-math
+title: Quorum Math — R + W > N
+level: SD
+difficulty: Intermediate
+tags: [replication, consistency, availability]
+prerequisites: [consistency-models]
+summary: Three numbers decide whether your replicated reads see your writes. Pick them wrong and either consistency or availability dies quietly.
+nextLevel:
+  - raft-consensus
+  - consistent-hashing
+---
+
+## The one inequality
+
+Given `N` replicas, `W` acks required on a write, `R` acks required on a read:
+
+**If `R + W > N`, at least one replica in the read quorum has the latest write.** You get read-your-writes consistency without a leader.
+
+That's the whole theorem. Everything else is picking the numbers.
+
+## Picking the numbers
+
+| N | W | R | Properties |
+|---|---|---|---|
+| 3 | 3 | 1 | Strongly consistent reads, writes block if any replica is down |
+| 3 | 1 | 3 | Fast writes, reads block if any replica is down |
+| 3 | 2 | 2 | **The sweet spot** — tolerates 1 failure, balanced latency |
+| 5 | 3 | 3 | Tolerates 2 failures, higher write latency |
+| 3 | 1 | 1 | Eventually consistent — fast, but you might read stale |
+
+The symmetric `W = R = ⌈(N+1)/2⌉` is what Cassandra calls `QUORUM` and Dynamo calls majority. It's the default for a reason: tolerates one node loss, keeps linearizability.
+
+## What the inequality does not give you
+
+- **Linearizability on its own.** You also need read repair and anti-entropy, otherwise two concurrent writes can both "win" at different replicas.
+- **Consensus.** Quorum reads tell you *a* recent value, not *the* agreed one. For that you need [Raft](/topic/raft-consensus) or Paxos.
+- **Protection from clock skew.** If you use last-write-wins with wall clocks, a laggy node can resurrect old values. Use version vectors or HLCs.
+
+## Sloppy quorum and hinted handoff
+
+Dynamo-style systems bend the rule: when a replica is unreachable, write to a *substitute* node and hand off later. This keeps writes available during partitions but violates the `R + W > N` guarantee for reads during that window. It's the "A" in CAP being chosen explicitly.
+
+<ProsCons
+  pros={[
+    "No leader — any replica can serve reads and writes.",
+    "Tunable per-request: downgrade R to 1 for dashboards, upgrade to QUORUM for money.",
+    "Tolerates ⌊(N-1)/2⌋ failures at the quorum setting.",
+    "Simpler operationally than consensus — no leader election, no log replication.",
+  ]}
+  cons={[
+    "No linearizability without extra work (read repair, version vectors).",
+    "Write amplification: N copies on every write, even when only 2 ack.",
+    "Latency = latency of the slowest replica in the quorum (tail-at-scale).",
+    "Sloppy quorum trades consistency for availability in a way that's easy to miss.",
+  ]}
+  realWorld="Cassandra ships with LOCAL_QUORUM as the production default for multi-region deployments: W=R=⌈RF/2⌉+1 inside one region, EACH_QUORUM across regions for the paranoid. Discord reads chat messages at QUORUM, writes at QUORUM — about 1.5ms p99 on a 3-replica cluster."
+/>
+
+## In an interview
+
+- State N, W, R explicitly. Don't say "we'll replicate three times" without saying how reads and writes are counted.
+- If asked "how does this handle a node failure?" — show the quorum still forms with `N−1` replicas.
+- The honest answer to "does this give linearizability?" is "quorum alone, no — with read repair and version reconciliation, mostly, with asterisks."

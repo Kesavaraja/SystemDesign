@@ -1,0 +1,177 @@
+---
+slug: workflow-engines
+title: Workflow Engines (Temporal, Cadence, Step Functions)
+level: HLD
+difficulty: Intermediate
+tags: [orchestration, saga, durability]
+prerequisites: [saga-pattern]
+summary: Durable execution for long-running business processes. Code that survives crashes, restarts, and weeks of waiting without you writing state-machine boilerplate. The modern answer to "how do we run a 3-day workflow that's retry-safe?"
+nextLevel:
+  - saga-pattern
+  - event-sourcing
+---
+
+## The problem
+
+Business processes span time: a 3-day user-onboarding flow with email verification + KYC check + account funding. The naive implementation:
+
+- **In-memory state machine**: crashes lose state.
+- **State in DB + cron + handlers**: possible, but you end up reimplementing timeouts, retries, versioning, visibility, and locking — poorly.
+- **Saga with events on Kafka**: works, but writing the orchestration manually is where [sagas get painful](/topic/saga-pattern).
+
+Workflow engines solve this: write the business logic as a function; the engine persists every step, replays on crash, handles timers across days, and gives you a UI to see every running workflow.
+
+## Durable execution
+
+The core trick: your workflow code is deterministic. The engine records every side effect (activity call, timer start, external event). On restart, it replays the function from the beginning, returning the recorded results — your code proceeds to the next uncompleted step.
+
+```ts
+// Temporal-style workflow (pseudocode)
+async function onboardUser(userId: string): Promise<void> {
+  await sendWelcomeEmail(userId)                    // activity 1
+  const kyc = await runKycCheck(userId)             // activity 2 (may take hours)
+  if (!kyc.passed) {
+    await notifyFailure(userId)
+    return
+  }
+  await sleep(days(3))                              // 3-day timer
+  const funded = await checkFunding(userId)         // activity 3
+  if (funded) await activateAccount(userId)
+}
+```
+
+This function might run for 3+ days. The server might restart 10 times. You don't write retry logic, state persistence, or timer management. The engine does.
+
+## How it works
+
+1. **You submit a workflow**: engine assigns a workflow ID, persists it.
+2. **Worker picks it up**, runs your function.
+3. **At each activity call**: engine persists the invocation, worker runs the activity (external call, DB write, whatever).
+4. **On activity completion**: engine persists the result.
+5. **On worker crash**: another worker picks it up, replays from the beginning using recorded results, proceeds past the last persisted step.
+
+Replays are fast (they're just function calls returning cached values). Only new work hits external systems.
+
+## Activities
+
+Activities are the units that interact with the outside world — API calls, DB writes, sends. They:
+- Can fail. Engine retries them with configurable policy (max attempts, backoff, jitter).
+- Have timeouts. Engine times them out and retries.
+- Can be idempotent (ideally) — if called twice, must produce the same effect.
+
+The split: workflow code is deterministic orchestration; activities are the non-deterministic I/O.
+
+## Timers
+
+```ts
+await sleep(days(3))
+```
+
+Three-day sleep. The engine persists a timer; the worker is released. On the scheduled wake, a worker resumes the workflow.
+
+This is the superpower — a workflow can wait for weeks without holding any thread or memory. Scheduled jobs become part of the workflow, not external cron entries.
+
+## Signals and queries
+
+- **Signals**: external events sent to a running workflow ("user clicked verify").
+  ```ts
+  const verified = await waitForSignal<boolean>('email-verified', {timeout: days(7)})
+  ```
+- **Queries**: read-only inspection of a running workflow ("what's the current state?").
+
+Enable human-in-the-loop flows: start a workflow, wait for user action, continue.
+
+## Versioning
+
+Workflows run for days or months. Your code changes meanwhile. The engine has to run a 5-day-old workflow with new code.
+
+Two strategies:
+- **Version marker in the workflow**: `if (versionCheck(1)) { ... new path ... } else { ... old path ... }`. Old executions follow old path; new start with new.
+- **Sticky queues / per-version workers**: a workflow sticks to the worker version that started it.
+
+Versioning is the hardest part of workflow engines in practice.
+
+## The ecosystem
+
+### Temporal
+
+Open-source, commercial company (Temporal Technologies). The modern leader. SDKs for Go, Java, TypeScript, Python, .NET, Ruby, PHP. Fork of Cadence (Uber).
+
+- **Pros**: polyglot, active development, cloud offering.
+- **Cons**: operational complexity (Temporal server is distributed).
+
+### Cadence (Uber)
+
+The original. Open-source, used at Uber scale. Temporal is a fork with cleaner APIs.
+
+### AWS Step Functions
+
+Managed. Workflow defined as JSON (Amazon States Language), not code. Less expressive but no infrastructure to run.
+
+- **Pros**: fully managed, cheap for low volume, integrates with all AWS services.
+- **Cons**: JSON is clunky for complex logic. Vendor lock-in. No local testing.
+
+### Airflow
+
+Originally for data pipelines (ETL), not business workflows. DAGs of tasks. Not durable like Temporal — tasks are scheduled, not resumable mid-execution.
+
+Use Airflow for batch ETL; use Temporal for business processes.
+
+### Prefect, Dagster
+
+Newer data pipeline tools, more modern UX than Airflow. Overlap with Temporal at the boundaries.
+
+### Netflix Conductor
+
+Open-source, JSON-based workflow definitions. Less popular since Temporal matured.
+
+## When to use
+
+- **Long-running business processes**: onboarding, fulfillment, subscription lifecycle, loan approval.
+- **Multi-step with compensation**: [saga pattern](/topic/saga-pattern) orchestration becomes simple.
+- **Human-in-the-loop**: workflows that pause for user action (signals).
+- **Scheduled recurring work**: cron on steroids with per-execution tracking.
+- **Complex retries and timeouts** that would be painful to code by hand.
+
+When not:
+- Simple request/response. Don't involve a workflow engine for a 100ms API call.
+- Pure async events where events-on-Kafka is simpler.
+- One-off scripts. A workflow engine is infrastructure; don't adopt for a single workflow.
+
+## Operational costs
+
+- **Temporal server**: 5+ services (frontend, matching, history, worker, UI) + Cassandra/Postgres + Elasticsearch for visibility. Not trivial.
+- **Workers**: your code running the actual activities. Scale separately.
+- **Visibility DB**: Elasticsearch for searching workflows by attribute. Grows fast; needs rotation.
+
+For small teams, AWS Step Functions is often the pragmatic choice despite its limitations. For large orgs with many workflows, Temporal pays off.
+
+## Common failure modes
+
+- **Workflow determinism broken**: using `Math.random()` or `Date.now()` directly inside workflow code. Replay returns different values; execution diverges. Engines provide sanctioned APIs for non-determinism.
+- **Long-running activities blocking workers**: an activity that takes hours ties up a worker thread. Use heartbeats + separate worker pool for long activities.
+- **Signal explosion**: millions of workflows waiting for signals = memory pressure. Partition workflows by concern.
+- **Workflow history too large**: an infinite loop in a workflow fills history until the engine refuses. Continue-as-new (restart with a fresh history) is the escape hatch.
+
+<ProsCons
+  pros={[
+    "Durable execution — survives crashes, deploys, infrastructure failures.",
+    "Timers and sleeps for days/weeks without resource cost — a game-changer for long business processes.",
+    "Visibility UI shows every running workflow, every step — invaluable for ops and support.",
+    "Replaces the custom-built state-machine-plus-cron-plus-retry infrastructure most teams build and maintain poorly.",
+  ]}
+  cons={[
+    "Operational complexity — Temporal server is a distributed system of its own.",
+    "Determinism constraint on workflow code is subtle; easy to introduce bugs.",
+    "Versioning long-running workflows is genuinely hard; mistakes cause workflows to stall.",
+    "Overkill for simple async work — don't reach for Temporal for a single 2-step process.",
+  ]}
+  realWorld="Uber built Cadence for their payments and fulfillment systems; Temporal is the commercial successor. Datadog, Snap, HashiCorp Cloud Platform, and many modern SaaS companies use Temporal for critical business workflows. Netflix uses Conductor internally for content-processing pipelines. AWS Step Functions powers many AWS internal workflows. Stripe's internal workflow engine (unpublished design) handles billions of long-running async flows."
+/>
+
+## Interview pitfalls
+
+- Hand-rolling 'durable execution' via DB rows + cron. You're reimplementing a workflow engine, badly.
+- Treating Airflow and Temporal as interchangeable. They solve different problems (batch ETL vs business processes).
+- Ignoring determinism. Random/time/UUID inside workflow code = silent breakage on replay.
+- Using workflow engines for 100ms request/response. Latency overhead; wrong tool.

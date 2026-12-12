@@ -1,0 +1,118 @@
+---
+slug: littles-law
+title: Little's Law
+level: SD
+difficulty: Beginner
+tags: [queueing, capacity, latency]
+summary: L = λ × W. Three variables. Rearrange it and you get almost every capacity calculation in a system design interview — concurrency, latency budget, queue depth, pool sizing.
+nextLevel:
+  - backpressure
+  - bulkhead-isolation
+---
+
+## The law
+
+In a stable queueing system (arrival rate = departure rate, long-term), the average number of items in the system equals the average arrival rate times the average time each item spends in the system:
+
+> **L = λ × W**
+
+- **L** — average number of items in the system (concurrency, queue depth, in-flight requests).
+- **λ** — average arrival rate (requests per second).
+- **W** — average time in the system (end-to-end latency per request).
+
+Simple. Powerful. It doesn't care what the system does — queue, service, pipeline, database connection pool, HTTP server, kitchen. The equation holds.
+
+## Rearrange it for interview answers
+
+### "How many threads do I need?"
+
+`L = λ × W`. L is thread count. λ is QPS. W is latency per request.
+
+> "We handle 10k QPS with 50ms average latency, so we need 10,000 × 0.050 = **500 concurrent threads** at steady state. Double to 1000 for burst headroom."
+
+### "What's my queue depth?"
+
+If arrivals exceed departures (temporarily), the queue grows. Once arrival = service rate, steady-state queue = `(λ × W_service) − 1`. Near saturation, queue grows without bound (Pollaczek-Khinchine for M/M/1).
+
+### "How many DB connections?"
+
+`L = λ × W`. QPS × query latency = concurrent queries in-flight. That's the minimum connection pool size.
+
+> "500 QPS, 20ms avg query time → 10 in-flight queries avg. Pool of 20 gives burst room."
+
+### "How many consumers for my queue?"
+
+If messages arrive at `λ` msg/sec and each takes `W` seconds to process, you need at least `λ × W` concurrent consumers to keep up (plus margin).
+
+## The 80% rule
+
+Little's Law tells you the average. Queueing theory (Kingman's formula) tells you the variance is terrible near saturation.
+
+For M/M/1 (Poisson arrivals, exponential service):
+
+> Average wait time = `(W_service × ρ) / (1 − ρ)`
+
+where ρ = utilization. When ρ = 0.8, wait = 4× service time. When ρ = 0.9, wait = 9×. When ρ = 0.95, wait = 19×. When ρ = 0.99, wait = 99×.
+
+**Translation: above 80% utilization, latency explodes.** This is why production systems target 60-70% CPU, not 90% — the alternative is user-visible tail latency.
+
+## Applying it to real design questions
+
+### "Can my service survive a 3× traffic spike?"
+
+Current: 10k QPS, 50ms latency, 500 threads.
+Spike: 30k QPS. For latency to hold at 50ms, you need 1500 threads. Do you have them? If not, queue depth grows, latency climbs (per Kingman), SLO breached, users retry, cascade.
+
+### "Why did adding caching help so much?"
+
+Caching dropped W from 50ms to 5ms. At the same λ (10k QPS), L drops from 500 to 50 concurrent requests. The service can handle 10× the traffic with the same thread pool.
+
+### "Why does my p99 spike during deploys?"
+
+A rolling deploy briefly reduces capacity. Effective λ/instance goes up. Utilization ρ climbs past 80%. Per Kingman, wait times explode. Tail latency spikes.
+
+## Concurrency vs throughput — the confusion
+
+- **Throughput** = λ. How many finish per second.
+- **Latency** = W. How long each takes.
+- **Concurrency** = L. How many in-flight at once.
+
+Adding more workers increases L. If service time W is unchanged, that means λ can grow. If the downstream can't handle the higher λ, W grows instead — more workers didn't help.
+
+**Little's Law doesn't tell you what to tune**; it tells you what the three variables must satisfy. The design question is *which* to change.
+
+## Stability assumption
+
+Little's Law holds for a **stable** system — one where the long-run arrival rate equals departure rate. If arrivals consistently exceed departures, the system is unstable; L grows without bound. The equation doesn't lie; the system does.
+
+Backpressure and load shedding exist to bring an overwhelmed system back to stability.
+
+## In an interview
+
+- Any capacity question → reach for Little's Law.
+- Any "what should the pool size be?" → L = λ × W.
+- Any "why is latency bad at high load?" → Kingman + Little's Law.
+- Any "how much headroom do we need?" → 80% utilization target, derived from queueing theory.
+
+<ProsCons
+  pros={[
+    "One equation applicable to any queueing system — service, pipeline, pool, kitchen.",
+    "Fastest way to size thread pools, connection pools, consumer counts.",
+    "Makes the utilization-vs-latency tradeoff numerical.",
+    "No assumption about arrival distribution — holds for any stable system.",
+  ]}
+  cons={[
+    "Averages only — doesn't speak to p99 or tail latency directly.",
+    "Requires the stability assumption; broken systems don't satisfy it.",
+    "Doesn't tell you *which* variable to tune — just the relationship.",
+    "Easy to misapply across non-homogeneous workloads (cheap queries + expensive queries in the same pool).",
+  ]}
+  realWorld="Google SRE book uses Little's Law to size every pool in the Borg scheduler. AWS Auto Scaling policies are implicitly solving for a Little's Law target (keep CPU under X% at Y QPS). The Kingman formula explains why Netflix's adaptive concurrency (Vegas) targets a specific utilization: above it, latency explodes faster than throughput gains."
+/>
+
+## Interview pitfalls
+
+- 'We'll size the pool for peak QPS.' Peak QPS × peak latency = the right number, not QPS alone.
+- 'Run at 100% CPU for efficiency.' Latency becomes unusable long before that.
+- Treating L, λ, W as independent. They're linked; change one and another adjusts.
+- Applying Little's Law to an unstable system. If arrivals outpace service, the law says L → ∞.

@@ -1,0 +1,143 @@
+---
+slug: materialized-views
+title: Materialized Views
+level: HLD
+difficulty: Intermediate
+tags: [databases, performance, derived-data]
+prerequisites: [caching-strategies]
+summary: Precompute a query's answer and store it. Trades write amplification and staleness for read speed. The halfway house between caching and full denormalization.
+nextLevel:
+  - change-data-capture
+  - event-sourcing
+---
+
+## The idea
+
+Some queries are expensive and run often. Options:
+
+1. **Run the query every time.** Slow.
+2. **Cache the result.** Fast reads; cache invalidation is your problem.
+3. **Materialize**: physically store the computed result as a table/view; update it as sources change.
+
+A **materialized view** is option 3 — a persistent snapshot of a query's output.
+
+```sql
+CREATE MATERIALIZED VIEW daily_revenue AS
+SELECT date_trunc('day', created_at) AS day,
+       sum(amount) AS total
+FROM payments
+WHERE status = 'succeeded'
+GROUP BY 1;
+```
+
+Queries against `daily_revenue` hit a precomputed table — millisecond instead of scanning payments. The tradeoff: when does it refresh?
+
+## Three refresh models
+
+### 1. Manual refresh
+
+```sql
+REFRESH MATERIALIZED VIEW daily_revenue;
+```
+
+- Simple, explicit.
+- Freshness controlled by your scheduler.
+- Fully blocks queries during refresh (Postgres) unless `CONCURRENTLY`.
+- Good for: nightly aggregates, dashboards updated hourly.
+
+### 2. Incremental maintenance
+
+The DB (or a middleware) watches source changes and updates the view incrementally. When a row in `payments` changes, only the affected day's total is recomputed.
+
+- Fresh in seconds.
+- Complex: not every query shape supports incremental maintenance. Simple joins + aggregations yes; window functions, recursive CTEs no.
+- Databases: Materialize (streaming DB), RisingWave, kSQL. Postgres has no built-in incremental support.
+
+### 3. Event-driven (CDC + stream processor)
+
+Treat the materialized view as a projection fed by the source's [CDC stream](/topic/change-data-capture):
+
+```
+payments table → CDC → Kafka → stream processor → projection table (used by app)
+```
+
+- Framework-level: Debezium + Kafka Streams / Flink / Materialize.
+- Decoupled from the source DB — no lock contention.
+- Freshness: seconds to minutes depending on pipeline lag.
+- Same pattern as [event sourcing](/topic/event-sourcing) read models.
+
+## What makes a good materialized view
+
+- **Query shape is stable.** You don't want to re-materialize every time the product changes.
+- **Reads are frequent.** Writes are expensive (amplified); pay off only when reads dominate.
+- **Source data changes less frequently than view is read.** If the view refreshes faster than it's read, you're doing wasted work.
+- **Some staleness is acceptable.** Materialized = snapshot. If the business needs real-time precision, cache + invalidate is sometimes better.
+
+## Variations in the ecosystem
+
+- **Postgres MATERIALIZED VIEW**: full refresh only. Manual. Great for daily/hourly rollups.
+- **Snowflake / BigQuery**: auto-maintained materialized views with incremental updates for common patterns. The DB decides freshness.
+- **ClickHouse MaterializedView**: inserts automatically propagate to the view. Append-only shape.
+- **Streaming databases** (Materialize, RisingWave, DuckDB): the view is updated incrementally as source rows change. SQL in, real-time out.
+- **Hand-rolled**: application code maintains a separate aggregate table via CDC. Most microservices use this pattern — more control, more code.
+
+## Materialized view vs cache vs secondary index
+
+| | Materialized view | Cache (Redis) | Secondary index |
+|---|---|---|---|
+| Storage | Persistent table | Ephemeral | Persistent, inside DB |
+| Freshness | Explicit refresh / incremental | TTL / manual invalidation | Immediate (txn-consistent) |
+| Query flexibility | Fixed | Any (as long as key known) | Index-aware queries only |
+| Update cost | Per-change or full refresh | Per-write invalidation | Per-write index maintenance |
+| Access pattern | Scans, aggregates | Point lookups | Point/range lookups |
+
+Materialized views cover a different niche: expensive aggregates + scans, where caching doesn't help (too many unique queries) and secondary indexes don't help (not a key lookup).
+
+## Cost analysis
+
+- Write amplification: each source write triggers an update to every materialized view it feeds. If the view is heavy (expensive joins), each write pays once more.
+- Storage: materialized view = extra table. Big aggregates can still be small (one row per day); joined projections can be large.
+- Staleness window: for a 5-minute refresh cadence on a dashboard query, staleness is up to 5 minutes. Document it.
+
+## Common failure modes
+
+- **View falls behind** when source write rate exceeds refresh capacity. Monitor lag.
+- **Schema drift**: source schema changes, view breaks. Automated DDL propagation is fragile.
+- **Full refresh locks the view** in Postgres — queries fail during the refresh unless using `CONCURRENTLY`.
+- **Incremental maintenance silently misses an update** when the stream processor has a bug. Manual recomputation is the recovery; it's slow.
+
+## When to reach for a materialized view
+
+- Dashboard aggregates: daily revenue, DAU counts, weekly active users.
+- Pre-computed joins: `user × order × payment` collapsed into a flat denormalized table for frontend.
+- Search facets: counts by category for a filter UI.
+- Time-series rollups: minutely → hourly → daily aggregates with downsampling.
+- Any query that would otherwise scan millions of rows on every page load.
+
+When not:
+- Point lookups by key (cache + DB index are better).
+- Real-time precision requirements (events, not snapshots).
+- Queries that change frequently (don't materialize what you'll stop using tomorrow).
+
+<ProsCons
+  pros={[
+    "Reads are fast — 1000× speedup for aggregate queries over large tables is routine.",
+    "Isolates expensive queries from the write path.",
+    "Incremental + streaming options give near-real-time freshness.",
+    "Decouples reporting/analytics from OLTP workload.",
+  ]}
+  cons={[
+    "Writes amplified — each source write updates every dependent view.",
+    "Staleness is a UX fact, not a bug. Communicate it.",
+    "Postgres full refresh locks the view; `CONCURRENTLY` partially mitigates but adds bloat.",
+    "Hand-rolled projections via CDC = another system to operate (Kafka Streams, Flink).",
+  ]}
+  realWorld="Postgres and Oracle have shipped materialized views for 20+ years; still a routine tool for reporting layers. Materialize (startup, 2019) built a streaming SQL DB around incrementally-maintained views — SQL semantics with sub-second freshness. Snowflake and BigQuery auto-maintain materialized views where they can and tell you when they can't. In microservices, the CDC-to-projection pattern replaces materialized views: the aggregate table lives in the consumer service, kept fresh via Kafka."
+/>
+
+## Interview pitfalls
+
+- Treating materialized views as caches. They persist; caches don't. Operationally very different.
+- Not acknowledging staleness. 'Real-time dashboard' + 'materialized view refreshed hourly' = angry users.
+- Full refresh of a billion-row view. Must be incremental or concurrent.
+- Forgetting write amplification. More views = more work per write to the source.

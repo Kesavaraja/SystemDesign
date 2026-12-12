@@ -1,0 +1,113 @@
+---
+slug: multi-region
+journey: drift
+part: 11
+title: How multi-region active-active made Drift usable in Dubai
+chirpMoment: "Year 3. Drift launches in Dubai. Every booking crosses the Arabian Sea to Mumbai. Latency — 180ms per request. For a 6-step booking flow, that's a full second added to every ride."
+topic: multi-region-active-active
+topics: [multi-region-active-active, crdts, consistency-models]
+checkQuestion: What makes session consistency easier to deliver than full strong consistency across regions, and what does it cost you the moment a user roams?
+---
+
+Meera opened the Drift app in a Careem-free corner of Jumeirah on launch morning, and the booking spinner spun for 1.8 seconds before any driver appeared on the map.
+
+She sat in the back of a borrowed GMC with the AC at its highest setting and the app in her palm and watched the spinner. She was supposed to be filming a launch video. The driver, a cheerful Keralite named Shibu, asked her if everything was okay. Everything was not okay. 1.8 seconds was the kind of number that ended rideshare companies in competitive markets.
+
+She called Arjun. It was 7:38 AM in Bengaluru.
+
+"Did we test latency from Dubai?" she asked.
+
+"We tested from Mumbai."
+
+"The Mumbai primary is in Mumbai, Arjun."
+
+A pause.
+
+"Every call to our API from Dubai is making a round trip across the Arabian Sea."
+
+"Yes."
+
+"How long is that?"
+
+"Eighty milliseconds one way. One-sixty round trip. Call it one-eighty with TLS. For a six-call booking flow —"
+
+"— that's a full second added to every ride." She watched the spinner. It was still going. "Arjun, we need to fix this before Thursday. The launch event is Thursday."
+
+He said *okay* and hung up and did not finish his coffee. He had three days and a problem that was a textbook problem and that Priya had been writing a design doc about for six months and that he had been quietly deferring because it looked hard and because he had, deep down, expected the first international launch to be a smaller city, less latency-sensitive.
+
+Dubai, it turned out, was going to teach them active-active the hard way.
+
+---
+
+**The shift.** The old architecture was simple to say: one region (Mumbai, `ap-south-1`), city-sharded Postgres, read replicas in other AZs within the same region. Dubai bookings hit a Mumbai primary, every time.
+
+The new architecture needed to be drawn on the whiteboard in the War Room before anyone tried to build it. Priya spent Monday night sketching it with the Dubai launch team on a videoconference.
+
+Three regions.
+- `ap-south-1` (Mumbai) — India cities' shards.
+- `me-central-1` (Dubai) — UAE and, eventually, Saudi.
+- `ap-southeast-1` (Jakarta) — Indonesia, Singapore.
+
+Each region ran a **full Drift stack** — booking service, matching, payments, the works. Each *city's shard* lived in the region closest to that city. Mumbai's shard stayed in Mumbai. Dubai's new shard went in Dubai. A Dubai pickup, a Dubai driver, a Dubai payment: all end-to-end within `me-central-1`. No Arabian Sea.
+
+The routing rule was **pickup location, not user home.** A Mumbaikar on vacation in Dubai, hailing a ride from Dubai Mall — routed to `me-central-1`. Their profile was *readable* from Dubai; the ride lived in Dubai's shard. A Dubai rider taking a trip to Mumbai (rare, but it happened) got routed to `ap-south-1` for the duration of that ride.
+
+Priya drew it with one arrow: *follow the pickup.*
+
+---
+
+**The hard part — the data that's actually shared.** Most of Drift's data was cleanly regional. A driver signed up in one country. A ride happened in one city. Payments settled to one country's banking rails. The regional isolation was natural.
+
+But two things crossed regions in a way that mattered.
+
+**The global driver count.** The management dashboard showed *how many drivers online globally.* The surge-pricing model for metro areas near borders (hypothetical, for now) depended on knowing something approximate about adjacent regions. You couldn't let two regions compute a counter independently and then simply add them — well, actually, you *could,* which was the fix.
+
+Priya proposed a **G-Counter CRDT.** Each region kept a local counter of drivers online in that region. The counters were independent. Incrementing Dubai's counter from eight hundred to eight hundred and one never had to talk to Mumbai. The *global count* was defined as the sum of all regional counters. Two regions incrementing simultaneously was mathematically fine — the sum was still the sum. No conflict was possible.
+
+See **[CRDTs](/topic/crdts)** for the family.
+
+**The user profile.** A rider's profile — name, saved addresses, payment methods — was readable from every region and writable from the region the rider was currently in. If a user updated their payment method in Dubai while their phone briefly had bad connectivity and the update also somehow queued in Mumbai, which write won?
+
+Priya settled on **last-write-wins with Hybrid Logical Clocks.** Each write carried an HLC timestamp. On conflict, the higher HLC won. It wasn't perfect. Occasionally, during a partition, a write made in one region got silently overwritten by a later write from another. But profile updates were rare — on the order of thousands per day across millions of users — and the loss was bounded and detectable. The disputes team got a handful of tickets a week they could reconcile manually.
+
+See **[consistency models](/topic/consistency-models)** for the vocabulary — strong consistency, eventual consistency, bounded staleness, read-your-writes, monotonic reads, and the per-surface tradeoffs Drift made.
+
+---
+
+**The launch, which was not perfect.** On Thursday morning Meera stood at a lectern at the Burj Park, flanked by two Drift cars, and welcomed Dubai to Drift. Her launch video on LinkedIn did not mention the active-active architecture. It mentioned a driver named Faisal who had moved to Dubai from Sharjah the year before and who was going to be Drift's first UAE driver on-the-ground.
+
+Suresh, who was now doing airport runs in Bengaluru in a newer car he had financed through Drift's partner program, sent Meera a WhatsApp message that morning: *madam, congratulations. Please come back soon.* She replied, *soon.*
+
+**The first incident, four weeks later.** A fiber break between Dubai and Mumbai, caused by a trawler in the Arabian Sea dragging a submarine cable, partitioned the two regions for two hours. Drift's booking rates in both regions were unaffected — each kept serving local rides from local shards. Payment reconciliation between regions paused and resumed when the cable was repaired. One hundred and twelve rides that crossed regions during the partition — a Dubai driver who happened to be in Mumbai that week, and such — were held in an intermediate state until the partition healed. The dispute queue got one hundred and twelve tickets, which the Dubai support team processed in a single afternoon.
+
+Ravi, who had added a green sticker to his MacBook three months earlier, added a small blue one next to it labeled *Dubai partition — 2h — no user-visible impact.* He kept the sticker. He was proud of it.
+
+---
+
+**The failure modes they learned to live with.**
+
+Region partition between Mumbai and Dubai — each keeps serving local rides. Cross-region reconciliation catches up on heal.
+
+Region failure (Dubai goes dark, hypothetical) — Dubai traffic reroutes to `me-central-1`'s secondary (or in the worst case, Mumbai), latency rises, service stays up.
+
+Eventual consistency on shared data — accepted. A global driver count might lag by ten seconds across regions. Surge pricing in border cities used the local view with a bounded staleness tolerance.
+
+The thing Drift explicitly didn't try: strong cross-region consistency for rides. Running Paxos across the Arabian Sea would have added two hundred milliseconds to every write. Booking's latency budget could not afford it. Each ride stayed region-local; the small set of truly-global data used CRDTs.
+
+Priya told the team, more than once, *active-active is the architecture of choosing which asymmetries you accept.*
+
+---
+
+Dubai grew to be Drift's third-biggest market inside eighteen months. The architecture that had been designed in three frantic days before launch kept working through Jakarta, Istanbul, and eventually a limited rollout in São Paulo.
+
+The finance team, now that there were five regions of data, had a new problem.
+
+They wanted the data all in one place, and they wanted it fresh.
+
+## The topics that fixed this
+
+- **[Multi-region active-active](/topic/multi-region-active-active)** — architecture, routing rules, the failure modes you accept.
+- **[CRDTs](/topic/crdts)** — the data structures that make eventual consistency correct for the right shapes.
+- **[Consistency models](/topic/consistency-models)** — the vocabulary for making per-surface tradeoffs explicit.
+
+**What broke next**: the finance team wanted to retrain the fraud model on the last ninety days of rides. The warehouse had a six-hour lag.

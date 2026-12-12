@@ -1,0 +1,135 @@
+---
+slug: exactly-once-semantics
+journey: ledger
+part: 4
+title: The night the ₹60,000 nearly left twice — and the lie called exactly-once
+chirpMoment: "Friday, 2:14 AM. A payout retry to Bank C uses the same idempotency key Ledger has always used. Bank C changed its interpretation of 'same request' at midnight. The second attempt would have sent ₹60,000 twice."
+topic: idempotent-consumer
+topics:
+  - idempotent-consumer
+  - retry-patterns
+---
+
+**Friday, 2:14 AM.** The pager fired on Aditi's phone, which she had for the last week kept on a wooden tray next to the bed — a habit she had picked up from Felix, who argued that payment platforms should have at least one adult awake near a laptop at all times. She was that adult that week.
+
+The alert read: `payout_worker: 3 consecutive failures on payout-batch-12883`. She was out of bed in seven seconds. She was at the kitchen table in forty.
+
+**2:16 AM.** The failure was in the payouts pipeline — the daily process that moved money from Ledger's pooled bank account to each merchant's own bank account, overnight, so merchants woke up to their revenue already deposited. Ledger had, at this point, one hundred and forty merchants across three banks. The pipeline had been working for nine weeks.
+
+Tonight, three payouts to Bank C had failed in a way Aditi had not seen before. The request had gone out: ₹60,000 to merchant `m-8814`, a construction supplier in Nagpur, with an idempotency key that Aditi's worker had generated as `payout_m-8814_2024-06-14`. The bank had returned, on the first attempt, HTTP 504 — gateway timeout. The worker had retried, with the same idempotency key, and had received a response that Aditi now read twice to be sure she was seeing it correctly:
+
+```
+HTTP 200 OK
+{
+  "status": "accepted",
+  "reference_id": "bnc_ref_49281",
+  "idempotent_replay": false
+}
+```
+
+The field that stopped her was `idempotent_replay: false`.
+
+In the Bank C documentation — Aditi opened it on her second monitor, scrolled to the idempotency section, and read it three times — Bank C claimed to honor idempotency keys for twenty-four hours. The same key within twenty-four hours should return the result of the first request, with `idempotent_replay: true`. But this response said *false*, which meant Bank C had treated the second request as a new one.
+
+Which meant that if the first request had, in fact, succeeded, Bank C was about to send ₹60,000 twice. Once for the first attempt. Once for the retry.
+
+Aditi's fingers went cold.
+
+**2:19 AM.** She called Felix. Felix answered on the first ring, which was something she had never known him to do before, and she realized later he had been awake too, because Felix was a person who felt the shape of a thing before it arrived.
+
+"The payout worker retried with the same idempotency key," she said, "and Bank C ignored it."
+
+"Which bank."
+
+"C."
+
+"Pull the request logs for the first attempt. We need to know whether Bank C saw it."
+
+The request logs were on a different server. Aditi SSH'd in. She had the log tailed in forty seconds. The first attempt, at 1:48 AM, had been sent. The connection had been established. The TLS handshake had completed. The HTTP POST had been written to the socket. The socket had been closed by the remote side at 1:48:22 — before any response byte came back. 504 at the gateway.
+
+"We don't know whether the bank processed it," Aditi said.
+
+"Right. We never know, from the client side, whether the other side applied a side effect when the connection drops before a response. That is the fundamental problem. Every retry in a distributed system is a gamble on *did it happen or didn't it.*"
+
+"And Bank C's idempotency key — which should have told us — is unreliable."
+
+"Right. So we have to protect ourselves on our side. Always."
+
+"How."
+
+Felix was quiet for a moment. He was sitting up in bed in Mumbai; she could hear his wife murmur something to him in the background.
+
+"We check," he said. "Before every retry, we query the bank for the state of the request with that idempotency key. If they already have a result, we use it. We never retry blind."
+
+"Their API has a query endpoint?"
+
+"Most do. Check Bank C's docs. If not, we pause the retry, raise a human alert, and wait."
+
+Aditi pulled up Bank C's documentation. Buried on page forty-two was an endpoint: `GET /payouts/by-idempotency-key/:key`. Return the status of any previous request made with that key. Aditi had not noticed it before because she had trusted the idempotency contract.
+
+She never did that again.
+
+**2:47 AM.** She called the endpoint. `GET /payouts/by-idempotency-key/payout_m-8814_2024-06-14`. The response:
+
+```json
+{
+  "requests": [
+    {
+      "reference_id": "bnc_ref_49280",
+      "status": "completed",
+      "amount": 60000,
+      "completed_at": "2024-06-14T01:48:19Z"
+    },
+    {
+      "reference_id": "bnc_ref_49281",
+      "status": "accepted",
+      "amount": 60000,
+      "created_at": "2024-06-14T02:14:43Z"
+    }
+  ]
+}
+```
+
+Two requests. Same idempotency key. First one completed at 1:48:19 — four seconds before the 504. The gateway timeout had not reflected the bank's actual state. The payment had gone through. The retry — which Bank C had accepted as a new request despite the shared idempotency key — was about to send ₹60,000 again, and the window was closing because the retry was `accepted` at 2:14:43 and would settle in six hours.
+
+Aditi had six hours to cancel the second request.
+
+**3:04 AM.** Bank C had a cancellation endpoint. Aditi called it. `POST /payouts/bnc_ref_49281/cancel`. The response was 200 OK, body `{ "status": "cancelled" }`. She exhaled. She watched the payout worker's dashboard. The second request, in Bank C's terms, was now cancelled; no second ₹60,000 would leave. The first request — the one from 1:48 — was already settled. The merchant would receive their ₹60,000. Once.
+
+Ledger's internal state was still, at this point, wrong. The payout worker, having never received a response to the 1:48 request, had marked it `pending`. The retry at 2:14 was now `cancelled`. There was no record, inside Ledger, of the actual ₹60,000 that had left on Bank C's side.
+
+Aditi wrote a correcting journal entry. She wrote the trace of the full incident into the audit log. She updated the payout worker's status for the 1:48 attempt to `completed` with a human-written note: *verified via Bank C query endpoint at 2:47 AM; original 504 was transport failure, not application failure.*
+
+**4:28 AM.** She and Felix were on the phone again. Dawn was starting at her kitchen window. She could hear the first scooters on FC Road.
+
+"We have to write a rule," she said. "No retry to any external system — bank, provider, anything — without first querying for the prior request's state. Never retry blind."
+
+"Yes. And we have to assume every idempotency contract is a lie until we verify it. Every bank, every integration, every webhook provider. Test it in staging. Know what they actually do."
+
+"And we have to accept something else."
+
+"What."
+
+"Exactly-once doesn't exist. From the outside. We can get at-least-once delivery from the network and at-most-once effect on our side — via idempotency — and if we're careful, the combination *looks* like exactly-once. But it's an illusion we build. It is not a property we are given."
+
+"That is right."
+
+"So *exactly-once semantics* is shorthand. The real sentence is: at-least-once delivery, idempotent application, verify when uncertain. That's the whole practice."
+
+"Write that on the wall."
+
+She wrote it on the wall. She stuck it next to Felix's *trial balance must balance.*
+
+**7:12 AM.** The payouts batch completed. One hundred and thirty-seven payouts went out clean. Three were paused for manual verification — Aditi's new rule, now enforced in code: if the first attempt returned any timeout or ambiguous status, the retry went into a `needs_verification` queue, and a human (her, that morning, with a second coffee) queried the bank's idempotency endpoint and resolved each one by hand.
+
+She wrote a post-mortem to the internal doc, timestamped 7:33 AM. She titled it *How we almost sent ₹60,000 twice, and what we learned about the word idempotent.*
+
+She did not know, as she posted it, that Felix was about to come back from a meeting with Mrs. Banerjee in which he had agreed to let Ledger handle a complicated payout — a wholesale saree order being split three ways across three banks — and that the payout would fail at the second bank halfway through, and that the question of *how to roll back the first step when the second one fails* would be the problem of the following month.
+
+## The topics that fixed this
+
+- **[Idempotent consumer](/topic/idempotent-consumer)** — idempotency is a contract both sides must honor, and must be tested, not trusted.
+- **[Idempotent consumer](/topic/idempotent-consumer)** — the same principle applied to outgoing requests: verify before retrying.
+- **[Retry patterns](/topic/retry-patterns)** — never retry blind; always query the authoritative state before issuing a duplicate.
+
+**What broke next**: a wholesale payout split across three banks succeeded on the first two steps and failed on the third, and Ledger had money in motion with no obvious way to put it back.

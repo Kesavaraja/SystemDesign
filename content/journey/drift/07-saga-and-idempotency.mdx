@@ -1,0 +1,125 @@
+---
+slug: saga-and-idempotency
+journey: drift
+part: 7
+title: How the saga pattern and idempotency ended Drift's double-charge era
+chirpMoment: Year 1.25. A screenshot of a rider's bank statement — ₹340 charged three times for one ride — goes viral on Twitter. The press reaches out. Arjun's co-founder calls him at midnight.
+topic: saga-pattern
+topics: [saga-pattern, idempotent-consumer, outbox-pattern]
+---
+
+The phone rang at 11:52 PM, which Arjun later thought of as an aggressive time to call. Not late enough to be an emergency. Late enough to be anger pretending to be composure.
+
+"You need to open Twitter," Meera said.
+
+Arjun was in bed, not quite asleep. He put Meera on speaker and thumbed Twitter open with the other hand. The top of his notifications was the same tweet, screenshot-quoted by eighteen different people, still climbing.
+
+The image was an HDFC statement. Three rows, same timestamp, same merchant string: **DRIFT MOBILITY PVT LTD**. ₹340, ₹340, ₹340. The caption, in English and Hindi both, said *@DriftRides charged me thrice for one ride. Support says "check with your bank." The bank says "check with the merchant." I just want my ₹680 back.*
+
+"How many?" Arjun said.
+
+"Priya ran the query. Two hundred and eleven riders in the last thirty days. Most got charged twice. Nine got charged three times. One poor woman in Kochi got charged four times for a ₹120 ride."
+
+Arjun sat up. The comforter slid off. "That's not nine people, Meera, that's the whole weekend's press cycle."
+
+"I know."
+
+"And it happens because —"
+
+"Because of the flaky-3G retry. Yes. Priya walked me through it. The phone sends `POST /complete`, the network drops, the phone retries. We re-run the whole pipeline. We re-charge. The ledger has no idea it's the same ride."
+
+He closed his eyes. He could see the flow in his head, step by step. He had drawn it on a whiteboard in September. He was proud of it then. Five neat boxes in a row.
+
+```
+1. Mark ride complete  (ride-service DB)
+2. Charge rider        (payment provider)
+3. Credit driver       (earnings ledger)
+4. Compute rating      (rating-service)
+5. Send receipt        (email worker)
+```
+
+It had never occurred to him to ask what happened when the client called it twice. The server, when it got a second `complete`, obediently did everything a second time. Including step 2. Including an actual card charge.
+
+"Meera, call Priya back and tell her nobody's shipping anything else this week. We're writing idempotency keys into every endpoint that moves money. Tonight."
+
+"She said that already." A pause. "She also said *I told Arjun about this in June.*"
+
+He didn't answer. He remembered the ticket. He had marked it *P2 — nice to have.*
+
+---
+
+**The first morning.** The team gathered in a conference room they had named Meeting Room 2 because the first one had a broken air conditioner. Priya was at the whiteboard with a marker. Her diagram was angry.
+
+"Every call that causes a side effect takes an idempotency key now," she said. "Client generates a UUID once. Retries reuse it. Server stores the key and the result on first success. Second call with the same key gets the same answer back. No re-execution."
+
+Arjun said, "so for complete-a-ride —"
+
+Priya wrote it on the board.
+
+```
+POST /rides/{id}/complete
+Idempotency-Key: 7d6c-9a2e-...   (same on every retry)
+
+server:
+  lookup(key) in idempotency_table
+    hit  → return stored result (no side effects)
+    miss → process, store (key, result), return
+```
+
+"Rider's phone can retry twelve times," she said. "Our server executes the pipeline once. The payment provider gets called once. The ledger gets one row. The twelve retries all see the same `already completed, already charged` response."
+
+"And the backfill," Meera said.
+
+"Everyone who was multi-charged in the last thirty days gets refunded this week. Automated. The refund path reuses the saga I'm about to draw."
+
+See **[idempotent consumer](/topic/idempotent-consumer)** for the whole discipline.
+
+---
+
+**The saga.** Idempotency stopped the double-execute. It didn't help the shape of failure Arjun had been quietly afraid of — the pipeline that *half-finished*. Step 2 charges the rider, step 3 fails to credit the driver, and now the system has your money but the driver is screaming into the app.
+
+The old answer was *call support*. Arjun loathed that answer.
+
+"Each step gets a compensation," Priya said. She drew a second table on the board, with two columns: *forward* and *undo*.
+
+| Step | Forward | Compensation |
+|---|---|---|
+| 1. Mark ride complete | UPDATE rides SET status='complete' | UPDATE rides SET status='disputed' |
+| 2. Charge rider | charge card | refund charge |
+| 3. Credit driver ledger | INSERT earnings | DELETE earnings |
+| 4. Compute rating | INSERT rating_event | DELETE rating_event |
+| 5. Send receipt | queue email | mark cancelled |
+
+An orchestrator — a durable workflow engine, saga state persisted in Postgres — walked the ride through the forward path. If a step failed, it ran the compensations in reverse. The rider got refunded, the ride got marked disputed, nobody had to call support.
+
+"What if the orchestrator itself crashes mid-saga?" the newest engineer, Rhea, asked.
+
+"Another instance picks it up," Priya said. "Saga state is on disk. The orchestrator process is stateless. The state is the saga."
+
+See **[saga pattern](/topic/saga-pattern)** — orchestration versus choreography, the careful choice of which compensations are even possible, the hard ones (you cannot un-send an email, so you send a correction).
+
+---
+
+**The outbox.** The third fix was the quiet one. Ride completion also published a `ride_completed` event that analytics, the driver app, and the rider app all consumed. The old code wrote to the ride DB, then separately published to Kafka. A dual write. If the Kafka publish failed and the DB write succeeded, downstream never heard about the ride. If the publish succeeded and the DB write failed, downstream heard about a ride that didn't happen.
+
+Priya replaced it with the **[outbox pattern](/topic/outbox-pattern)**: ride state and the outbound event both went into the same DB transaction. A Debezium relay tailed the outbox table and published to Kafka asynchronously. Ride completion and event publication became atomic — you couldn't have one without the other.
+
+Arjun watched her sketch it and remembered Meera's voice at midnight — *the bank says check with the merchant.* The outbox was the version of that conversation nobody would ever have to have again.
+
+---
+
+**The press.** Meera went on a local Mumbai morning show on Saturday. She did not use the word *regret*. She said, "A real problem hurt two hundred and eleven riders. Here is what happened. Here is what we fixed. Every refund is automatic and already running. The engineering write-up goes up tomorrow." The show's host, who had been readying a harder question, moved on.
+
+The post-mortem went live Sunday. Twelve-thousand-word technical write-up, screenshots of the saga diagram, the actual commit hashes of the idempotency rollout. Hacker News debated whether Drift should have used a stricter 2PC. Reddit debated whether the compensation for *send receipt* was really the right pattern. The applicant pipeline that week doubled.
+
+Suresh, the Bandra driver who had been there since day one, called Arjun directly — he still had the number — and said, *bhaiya, my earnings showed up correctly yesterday. First time in two weeks.* Arjun said thank you three times and hung up and sat quietly at his desk for a minute.
+
+---
+
+## The topics that fixed this
+
+- **[Saga pattern](/topic/saga-pattern)** — orchestration vs choreography, compensating transactions, the orchestrator's own durability.
+- **[Idempotent consumer](/topic/idempotent-consumer)** — the discipline for making every retry safe, not just the obvious ones.
+- **[Outbox pattern](/topic/outbox-pattern)** — the dual-write problem Drift stopped pretending wasn't a problem.
+
+**What broke next**: the ETA service — a nice-to-have on the booking response — took down booking for the entire city of Mumbai.

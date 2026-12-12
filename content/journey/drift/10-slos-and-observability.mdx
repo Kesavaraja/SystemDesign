@@ -1,0 +1,124 @@
+---
+slug: slos-and-observability
+journey: drift
+part: 10
+title: How SLOs and the four golden signals replaced "Arjun checks the dashboard"
+chirpMoment: Year 2.5. Drift has 45 engineers. Arjun is in a sales meeting when the matching service degrades. He doesn't know until a customer tweet surfaces three hours later. The company's fire-fighting is bottlenecked on one person's attention.
+topic: slos-and-error-budgets
+topics: [slos-and-error-budgets, observability-golden-signals]
+---
+
+Arjun missed the outage because he was in a meeting with HDFC.
+
+The meeting was about becoming the default ride-hailing option in HDFC's super-app, and it had been on his calendar for three weeks. At 2:40 PM, while Arjun was explaining Drift's fraud model to a vice-president of partnerships, the matching service's p99 latency crossed four seconds. At 3:10 PM, an engineer on the matching team — a new hire whose name Arjun could not immediately recall — rolled back a config change that had caused it. Nobody paged Arjun. Nobody paged Priya. At 6:03 PM, Arjun was in a cab back to the office when his phone pinged with a quoted tweet:
+
+> *@DriftRides was broken for an hour this afternoon. No warning. No status page. Fix your matching. — @mumbai_commuter_42*
+
+Three hours after. Three hours. Arjun opened Slack in the back of the cab and found the engineering channel.
+
+> **vikram**: matching p99 spiked 2:40–3:10, rolled back a config, it's fine now
+>
+> **arjun**: why wasn't i paged
+>
+> **vikram**: didn't want to wake anyone, it fixed itself in 30min
+>
+> **arjun**: it didn't fix itself. you fixed it.
+>
+> **arjun**: and nobody updated the status page
+>
+> **vikram**: didn't know we had one
+
+Arjun sat with the phone in his lap for a long minute.
+
+He had been Drift's human monitoring system for two and a half years. He had internalized the normal shapes of the booking graphs so thoroughly that a wobble triggered an alarm in his head inside thirty seconds. On a Tuesday morning he could feel through his phone when matching was slow. It was a kind of pattern recognition that had kept the company alive at scale.
+
+It did not scale past one person. Vikram, hired four weeks ago, did not have it. Rhea, coming up on her first year, did not have it. The two hundred and twelve engineers Drift was planning to hire this year would not have it.
+
+He typed *we need a vocabulary*. He sent it to Priya. She called him back inside a minute.
+
+"I've been waiting for you to say that," she said.
+
+---
+
+**The hire.** Priya had been quietly interviewing for an SRE lead for two months. The next morning she introduced the candidate to the engineering staff in Meeting Room 2.
+
+"This is Ravi," she said. "Ex-Flipkart, ex-Atlassian. He'll own the SLO program and the on-call rotation."
+
+Ravi was short, a little round, wore a maroon polo and square silver-framed glasses. He had brought a roll of green and yellow and red electrical tape to the meeting, which he set on the table and did not explain. Later Rhea would learn that he color-coded every service's observability status with tape on the side of his MacBook, and that when the yellow tape ever came off a laptop entirely, he would know the company had moved to full SLO maturity. The tape was his quirk and his calendar.
+
+"We're going to write down what *good* means," he said, by way of introduction. "Then we're going to measure it. Then we're going to stop paging people who are not the problem. Any questions?"
+
+Rhea said, "Isn't that just —"
+
+"Yes," Ravi said, "it's just. The 'just' is three months of work."
+
+---
+
+**Fix 1 — the SLO sheet.** Ravi's first deliverable was a Google Sheet with four rows. Not forty. Not four hundred. Four.
+
+He had spent a week in one-on-ones with the product leads, asking a single question: *what is the user-visible promise this feature makes?* He threw away the ones that were too internal to matter (database write latency, cache hit rate). He kept the ones that mapped directly to something a rider or driver could notice.
+
+| User journey | SLO | Measurement window |
+|---|---|---|
+| Book a ride | 99.5% succeed in < 3s | rolling 30 days |
+| See driver on map | 99.9% of location updates arrive < 500ms after sent | rolling 7 days |
+| Complete payment | 99.95% result in correct ledger state | rolling 30 days |
+| Driver receives ride offer | 99.5% delivered in < 2s | rolling 7 days |
+
+Each SLO came with its inverse — the **error budget.** 99.5% success over 30 days meant 0.5% allowed badness, which worked out to 216 minutes a month. The team could *spend* the 216 minutes however they wanted. On a bad deploy. On a planned maintenance. On a risky experiment. What they could not do was spend it without noticing.
+
+The rule, which Ravi wrote in bold at the top of the sheet: *When the error budget is burning faster than the policy allows, no new feature launches until it's healthy. The budget is the only lever that balances reliability against velocity.*
+
+See **[SLOs and error budgets](/topic/slos-and-error-budgets)** for the vocabulary.
+
+Vikram, who had rolled back the config and gone home, read the sheet the next morning and messaged Arjun privately. *I would have paged if I'd known the SLO had budget. I thought I was protecting people.* Arjun wrote back *that's exactly why we need to write them down.*
+
+---
+
+**Fix 2 — the four signals, everywhere.** Ravi required every service to have the same four numbers on a standard dashboard. No exceptions. No special cases. When a team proposed a new service, the dashboard had to exist before the service could roll to production.
+
+- **Request rate** — requests per second to this service.
+- **Error rate** — percentage failing (by HTTP status code, by exception class).
+- **Latency** — p50, p90, p99 on the same graph.
+- **Saturation** — how full is the slowest resource? CPU, queue depth, thread pool, DB connections.
+
+The point was not the numbers. The point was that every engineer on call could open any service's dashboard and read the same four shapes. The muscle memory of *where to look* was now shared instead of locked inside Arjun's head.
+
+See **[observability — golden signals](/topic/observability-golden-signals)**.
+
+---
+
+**Fix 3 — the cruelest fix.** Ravi deleted alerts.
+
+He opened the PagerDuty configuration and counted. One hundred and eighty-three active alert rules. He went through each one with the owning team. He asked two questions. *Does this page a human?* and *If so, is a user noticing the thing this alert measures?*
+
+Rules that paged and whose metric had no user visible symptom — CPU spikes that always auto-recovered, memory watermarks nobody acted on — he turned off. Rules that paged for user-facing symptoms he kept. Rules that were "useful for debugging but not actionable at 3 AM" got turned into dashboards.
+
+One hundred and eighty-three rules became twenty-nine.
+
+Three engineers quit the rotation; one of them came back a month later saying it was the first night of unbroken sleep he had had in eight months.
+
+The new alerts fired only on user-facing symptoms:
+
+- "Book-a-ride p99 > 3s for 5 minutes."
+- "Payment ledger drift > ₹10K in the last hour."
+- "Driver-offer delivery < 99% over last 10 minutes."
+
+The engineer who woke up at 3 AM now knew, before they opened the laptop, what the user was seeing. Diagnosis started halfway through.
+
+---
+
+**The culture change.** The real fix was not the dashboards. It was the Friday ops review, which Ravi now ran. Every service lead read their four signals. Every team with a burned error budget talked about why. Every team that had budget left got teased a little — *so what are you going to risk this week.*
+
+Arjun stopped checking graphs. He trusted the dashboards and the people. He had one weekly habit left: he opened the four-signals grid every Monday morning with his coffee, scrolled from top to bottom, and if nothing was red, closed the tab.
+
+Meera, who had become CEO six weeks earlier, noticed this and said she could see him *actually relax* for the first time in three years.
+
+Ravi, by month three, had replaced the yellow tape on his laptop with green.
+
+## The topics that fixed this
+
+- **[SLOs and error budgets](/topic/slos-and-error-budgets)** — the vocabulary that balances reliability against velocity.
+- **[Observability — golden signals](/topic/observability-golden-signals)** — the four numbers every service owes you, no exceptions.
+
+**What broke next**: Drift opened in Dubai, and every booking crossed the Arabian Sea to a Mumbai primary. Latency went from 80ms to 260ms overnight.

@@ -1,0 +1,136 @@
+---
+slug: service-discovery
+title: Service Discovery
+level: HLD
+difficulty: Intermediate
+tags: [networking, microservices, resilience]
+prerequisites: [load-balancing]
+summary: How does service A find a healthy instance of service B? Three patterns, all in production somewhere — and the one you pick determines how fast you detect failures.
+nextLevel:
+  - load-balancing
+  - service-mesh
+---
+
+## The problem
+
+Service A wants to call service B. In a monolith, B is a function call. In microservices:
+- There are N instances of B, auto-scaled, on IPs that change.
+- Some instances are healthy, some are not.
+- B gets deployed multiple times a day; IPs change again.
+- A new region comes online; B exists there too now.
+
+A needs to know *some IP of a healthy B* at the moment of each call. That's service discovery.
+
+## Three patterns
+
+### DNS-based
+
+Each service has a DNS name (`b.internal.company.com`). It resolves to a list of IPs. A caches the result for TTL seconds. When TTL expires, A re-resolves.
+
+- **Pros**: no new infrastructure. HTTP clients already understand DNS.
+- **Cons**: TTL-based staleness. DNS caching at every layer (OS, JVM, libc) makes TTL hard to trust. Minimum detectable failure is ~TTL + cache-layers lag — often 60 seconds.
+- **Fits**: simple setups, legacy integration, cross-region routing.
+
+### Client-side discovery (registry)
+
+Services register with a registry (Consul, Eureka, etcd). On each call, client fetches the current instance list from the registry (or watches it), picks one, calls.
+
+```
+  Service B instance ─► registers in Consul ─► instance list available
+                                                        │
+                                                        │ A fetches / watches
+                                                        ▼
+                                               Service A client lib ─► calls B
+```
+
+- **Pros**: sub-second update propagation. Rich health-check semantics.
+- **Cons**: client libraries must integrate with the registry. Polyglot pain — SDK per language.
+- **Fits**: Netflix-scale microservices with a dedicated client library (Eureka + Ribbon was the canonical combination).
+
+### Server-side discovery (load balancer)
+
+A talks to a load balancer at a known address. The LB knows where B's instances are; it routes the request.
+
+```
+  Service A ──► LB (knows B's instances) ──► Service B instance
+```
+
+- **Pros**: client knows nothing about discovery. No client-side state. Works with any language.
+- **Cons**: LB is now on the hot path for every call. Adds a hop. The LB itself must be discovered.
+- **Fits**: Kubernetes (kube-proxy does this), AWS ALB-per-service.
+
+## Kubernetes service discovery
+
+The most common modern deployment. Kubernetes gives you:
+
+- **Service DNS**: `my-service.my-namespace.svc.cluster.local` resolves to a virtual IP.
+- **kube-proxy**: intercepts traffic to that virtual IP, load-balances to pods via iptables or IPVS rules.
+- **Headless services**: `clusterIP: None` makes the DNS name resolve to the list of pod IPs — client-side discovery via DNS.
+
+Kubernetes is a hybrid: DNS for the discovery, server-side (iptables) for the routing. Good enough for most workloads.
+
+## Health checks are the whole game
+
+A registry entry that says "healthy" when the instance is actually dead means A keeps sending traffic to a corpse. Levels of health:
+
+- **Liveness**: is the process running? Answered by TCP connect.
+- **Readiness**: is the instance ready to serve? Answered by an HTTP endpoint (`/health`, `/ready`).
+- **Deep health**: can it actually service a request end-to-end? Answered by a synthetic query that exercises dependencies.
+
+Each level catches different failures. Liveness won't catch "the service is up but its DB connection is broken." Deep health will — but is expensive to run.
+
+Interval and timeout tune the trade:
+- Shorter interval = faster failure detection = more health-check traffic.
+- Longer timeout = tolerates slow responses = slower failure detection.
+
+Typical: 5s interval, 3s timeout, 3 failures before marking unhealthy = ~15s to detect.
+
+## Sidecar discovery (service mesh)
+
+See [service mesh](/topic/service-mesh). Envoy sidecars register, discover, and route. The control plane (Istio Pilot) distributes routing tables.
+
+- **Pros**: polyglot-free, rich routing, mTLS everywhere.
+- **Cons**: operational complexity, sidecar overhead.
+- **Fits**: large microservices deployments where the complexity pays for itself.
+
+## Failure and staleness
+
+Even the best discovery has a lag between "instance died" and "clients stop sending to it."
+
+Mitigations:
+- **Fast health checks** — 1-5s cycles instead of 30s.
+- **Client-side eviction** on connection errors — if a client gets 3 errors to an IP, remove it from the local cache immediately, don't wait for the registry.
+- **Outlier detection** at the LB — automatic ejection of an IP that returns N 5xx in M seconds.
+- **Retry with different instance** — see [retry patterns](/topic/retry-patterns). On error, pick another target.
+
+## Which pattern when
+
+| Scale | Pattern |
+|---|---|
+| < 10 services, simple infra | Kubernetes default (DNS + kube-proxy) |
+| 10-50 services, need fast failover | Consul + client-side + Envoy LB |
+| 50+ services, polyglot, cross-region | Service mesh (Istio, Linkerd) |
+| Legacy integration | DNS + externally-managed LB |
+
+<ProsCons
+  pros={[
+    "Decouples callers from the physical location of callees — the whole point of microservices.",
+    "Health-check integration means clients stop talking to dead instances automatically.",
+    "Rich routing (canary, geo, tier) becomes possible once the registry knows per-instance metadata.",
+    "Kubernetes gives you adequate discovery for free out of the box.",
+  ]}
+  cons={[
+    "Failure detection lag is unavoidable; minimum 5-15 seconds for most patterns.",
+    "DNS TTL is lied about everywhere — sub-TTL changes often don't propagate.",
+    "Client-side discovery requires SDK support in every language.",
+    "Registry itself is a dependency with its own availability story.",
+  ]}
+  realWorld="Netflix open-sourced Eureka in 2012, powering client-side discovery for thousands of microservices. HashiCorp's Consul is the ops-focused alternative; still popular in Terraform-centric shops. Kubernetes Services are the default modern answer — most teams don't think about discovery because K8s abstracts it. Istio's mesh-based discovery is where the 5000+-service deployments end up."
+/>
+
+## Interview pitfalls
+
+- Hardcoded hostnames. 'We'll just use b.company.com' breaks the moment b is deployed to 10 regions.
+- No health-check story. A registry that trusts registration-time alone sends traffic to zombies.
+- Treating service discovery as instant. Clients always have a stale view for seconds.
+- Ignoring the registry's own availability. If your registry is down, every new client failure is a cascade.

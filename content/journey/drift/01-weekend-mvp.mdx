@@ -1,0 +1,80 @@
+---
+slug: weekend-mvp
+journey: drift
+part: 1
+title: The weekend MVP — one city, forty drivers
+chirpMoment: Week 1. One Node server, one Postgres, forty rickshaw drivers in Bandra. Arjun is user #1 and he's riding home from the office.
+---
+
+**Saturday, 10:12 PM.** Arjun Mehta was standing outside a kirana on Linking Road, Bandra, watching a Nokia feature phone ring in Suresh Yadav's hand. Suresh — khaki shirt, rolled sleeves, a photo of his daughter wedged into the dashboard of his auto rickshaw — answered on the third ring, listened, nodded once, and pointed at Arjun.
+
+"Sir, you booked?"
+
+"I booked." Arjun's own phone showed the Drift app, which was not an app so much as a mobile web page running on a $5/month DigitalOcean droplet. The screen said: *Driver confirmed. Suresh Y. Arriving in 2 min.*
+
+Suresh was ten feet away. He laughed.
+
+That was ride number one. Forty drivers, forty laminated Drift stickers Meera had printed at a shop in Lower Parel that afternoon, one Node server, one Postgres, and the entire city's worth of monsoon-washed streets between them and anything you'd call a company.
+
+**One week earlier.** Meera Iyer had put a notebook on the table at the Blue Tokai in Bandra West and said, "I've ridden with thirty-seven drivers this month. The problem is not demand." Arjun, who had spent four years writing Kafka consumers at a food-delivery company, had closed his laptop. "What's the problem?"
+
+"Trust and dispatch. The drivers don't trust the apps. The apps don't dispatch fairly."
+
+"So we build an app the drivers trust."
+
+"So we build an app the drivers trust."
+
+They did the stickers that week. Meera walked the Bandra auto stand with a clipboard and signed up forty drivers in two days, mostly because she rode with each of them for fifteen minutes first. Arjun wrote the backend on his balcony with a mug of filter coffee and the ceiling fan at speed three. He did not start with a diagram. He started with a `CREATE TABLE`.
+
+```sql
+CREATE TABLE drivers (
+  id SERIAL PRIMARY KEY,
+  name TEXT, phone TEXT,
+  lat DOUBLE PRECISION, lng DOUBLE PRECISION,
+  available BOOLEAN DEFAULT true,
+  last_seen TIMESTAMP DEFAULT now()
+);
+```
+
+Then the matcher. Arjun spent two hours trying to decide whether to use PostGIS and gave up. PostGIS was for later, for the version of himself who had earned the right to think about spatial indexes. For forty drivers in a five-kilometer radius, there was a three-line SQL query that would do fine:
+
+```sql
+SELECT id, lat, lng
+FROM drivers
+WHERE available = true
+  AND lat BETWEEN $1-0.02 AND $1+0.02
+  AND lng BETWEEN $2-0.02 AND $2+0.02
+ORDER BY sqrt(power(lat - $1, 2) + power(lng - $2, 2))
+LIMIT 5;
+```
+
+A bounding box of about two kilometers on a side, then a Euclidean sort, then the top five. Twenty milliseconds per query. He could have drawn it on a napkin. He had, in fact, drawn it on a napkin — the same napkin where Meera had sketched the driver stand at the Bandra station, a flat rectangle with little x's for the rickshaws parked along it. He thought of the system that way, as a map with x's on it that moved slowly.
+
+**Driver side** was a page that polled `/heartbeat` every ten seconds and sent the phone's GPS. **Rider side** opened the page, pressed *find a ride*, got five drivers back, picked one. There was no push, no queue, no cache. The rider hit refresh. The driver kept the browser tab open. When a rider picked a driver, the server called the driver's phone via a Twilio hack Arjun had wired in at 2 AM on Thursday.
+
+That was it. That was the whole thing.
+
+```
+Rider mobile ──► Node (Express) ──► Postgres (drivers, rides, users)
+Driver mobile ──► Node /heartbeat ──► UPDATE drivers SET lat, lng, last_seen
+```
+
+**Sunday, 11:05 PM.** Arjun sat on his balcony with the laptop on his knees and watched the terminal. The log was short enough that he could read every ride as it happened. Seventeen rides on day one. Twenty-three on day two. By Sunday night, forty-two. He didn't have a dashboard. He had a `tail -f` on an Express log and a mental model that fit entirely in his head.
+
+Meera called at 11:30. He could hear the city through the phone — somewhere near Khar, a train horn, a dog.
+
+"Suresh wants to know when we'll have more riders," she said. "He did six trips today. He's happy."
+
+"Tell him we're coming."
+
+"I told him we're coming."
+
+Arjun stared at the laptop. He thought about the napkin, the x's on the rectangle, the three-line SQL. He thought about every talk he'd ever heard a senior engineer give at a meetup where they said *at first we used Postgres and then we moved to a real geospatial store*. He had always nodded along, as though he too had earned that journey. He had not earned it yet. He would earn it the honest way — by watching the three-line query get slow.
+
+He did not know that the query would get slow in six weeks. He did not know that by then, four thousand drivers would be on the platform, that Suresh Yadav would have logged 1,100 trips and bought a laminated Drift decal for the back of his rickshaw at his own expense, or that on a Wednesday evening in September, somewhere between 7 and 8 PM, the `ORDER BY sqrt(power(...))` clause would start taking 1.2 seconds and riders would begin closing the app.
+
+He did know, sitting on the balcony with the fan at speed three and the city breathing under him, that whatever came next, it had to be built on top of this. That the patterns in the whitepapers were not backwards-compatibility hacks. They were the taxes you paid when you'd earned the right to pay them.
+
+He closed the laptop. He went inside. He made another coffee.
+
+**What's next**: forty drivers became four thousand faster than he thought.

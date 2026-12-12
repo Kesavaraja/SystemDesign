@@ -1,0 +1,132 @@
+---
+slug: design-distributed-cache
+title: Design a distributed cache (Redis-shape)
+prompt: Design a general-purpose, distributed, in-memory key-value cache. Clients GET/SET/DEL/EXPIRE keys. 10TB total capacity across the fleet, 10M ops/sec, 99.9% availability, add and remove nodes without data loss.
+summary: The one system where consistent hashing, hot keys, eviction, and replication all converge in a single design.
+references:
+  - consistent-hashing
+  - hot-key-mitigation
+  - cache-stampede
+  - quorum-math
+rubric:
+  - Named consistent hashing with virtual nodes for sharding.
+  - Discussed replication (primary-replica per shard) and failover.
+  - Addressed hot keys (local client cache + request coalescing).
+  - Chose eviction policy (LRU, LFU, TTL) with reasoning.
+  - Handled resharding without data loss.
+  - Mentioned persistence options (RDB snapshots, AOF logs) even though this is 'cache.'
+---
+
+## Numbers first
+
+- 10 TB total, 100 GB per node → 100 nodes. Add replication (2×) → 200 nodes.
+- 10M ops/sec / 100 shards = 100k ops/sec/shard. Each node must sustain that — easy for in-memory, hard if replicated synchronously.
+- Average value size 1 KB → 10 B keys total. Hash lookups must be O(1).
+
+## Shape
+
+```
+       ┌──────────────┐
+Client │  Client SDK  │─── consistent hash on key → shard
+       │  (ring in    │
+       │   memory)    │
+       └──────┬───────┘
+              │
+     ┌────────┴────────────────────────────────────┐
+     ▼                 ▼                           ▼
+┌──────────┐      ┌──────────┐                ┌──────────┐
+│ Shard 1  │      │ Shard 2  │     ...        │ Shard N  │
+│  primary │      │  primary │                │  primary │
+│    │     │      │    │     │                │    │     │
+│    ▼     │      │    ▼     │                │    ▼     │
+│  replica │      │  replica │                │  replica │
+└──────────┘      └──────────┘                └──────────┘
+```
+
+- **Client-side sharding via [consistent hashing](/topic/consistent-hashing)** with virtual nodes. SDKs hold the ring; coordinator doesn't sit on the hot path.
+- **Primary-replica per shard** for availability. Async replication = fast writes, small loss window on primary crash.
+- **Coordinator (etcd / Zookeeper)** holds cluster topology: which nodes exist, their roles, the ring. SDKs watch for changes.
+
+## Data model
+
+Opinionated: just KV, with TTL. No complex types. If you want sorted sets or hashes, build a Redis clone separately.
+
+```
+SET key value [TTL]
+GET key → value | NOT_FOUND
+DEL key
+EXPIRE key ttl
+```
+
+Hash table under the hood, with eviction when memory full.
+
+## Eviction
+
+- **LRU**. Simple, good default. O(1) via linked list + hash (see LRU in standard CS).
+- **LFU**. Better for Zipfian access (most content caches). More memory overhead.
+- **TTL-based**. Combine with LRU — expired keys evicted first, then LRU among non-expired.
+- **Allkeys vs volatile**: `allkeys-lru` evicts even keys without TTL; `volatile-lru` only evicts expiring keys. Different use cases.
+
+Let the operator choose per deployment. Redis's `maxmemory-policy` is the standard.
+
+## Hot keys
+
+See [hot-key mitigation](/topic/hot-key-mitigation). The cache cannot be your hot-key solution; it is often the target of hot keys.
+
+- **Client-side local cache** for very hot keys (30-second TTL in the client SDK). 10,000 → 1 ops/sec per client.
+- **Request coalescing** at the client — concurrent GETs for the same key dedup.
+- **Read replicas per shard** for read-heavy hot shards.
+- **Key splitting** for write-heavy counters (global counter `visits:count` → `visits:count:0..99`).
+
+## Resharding
+
+Adding a node: the ring changes, a slice of each shard's data must move.
+
+- **Mark new node joining.** Coordinator updates topology.
+- **Background migration.** Keys that now hash to the new node are copied from the old. Both old and new serve the key during migration.
+- **Cutover.** Once all keys are copied, SDKs route to the new node. Old node drops them.
+- **Client-side consistency.** During migration, SDKs may hit either node; writes to the key must land on both until cutover (dual-write). Short window (seconds to minutes per slot).
+
+Redis Cluster does this per 16384 "slots." Slot ownership is the migration unit.
+
+## Replication and failover
+
+- **Async replication** (default). Writes return after primary ack. Replica trails by milliseconds.
+- On primary crash, replica promoted. Loss window = unreplicated writes (ms).
+- **Sync replication** (optional, slower). Writes wait for replica ack. Zero loss, latency doubles.
+- **Quorum** possible but usually overkill for a cache; see [quorum math](/topic/quorum-math).
+
+Failover triggered by coordinator — Sentinel-style gossip, or etcd leader lease.
+
+## Persistence (even in a "cache")
+
+- **RDB snapshots.** Point-in-time dump every N minutes. Fast restart, some loss.
+- **AOF (append-only file).** Every write appended to disk. Near-zero loss, slower.
+- **Hybrid.** Both — RDB for restart, AOF between snapshots.
+
+Many deployments run pure in-memory (no persistence); rebuild from source on restart.
+
+## Client SDK
+
+Sits in every caller. Does:
+- Consistent-hash ring lookup.
+- Connection pooling per node.
+- Pipelining (batch many ops into one round-trip).
+- Local cache (optional, for hot keys).
+- Retry on transient errors (with jitter).
+
+The SDK is where most of the engineering is. Server is simpler than you think.
+
+## What I'd flag as risks
+
+- **Large value writes block single-threaded workers.** Set a max value size; chunk larger values application-side.
+- **Blocking commands (`KEYS *`, long `SCAN`)** on primary during peak. Educate operators or reject on busy nodes.
+- **Node OOM.** Memory pressure must be a monitored condition — eviction kicks in but can lag spikes.
+- **Clock skew for TTLs.** Rely on monotonic deltas, not wall clock.
+
+## Interview pitfalls
+
+- Treating the server as the hard part. The SDK is where it lives.
+- No sharding story. Scale ends at one node.
+- No eviction story. Caches that grow forever break at the memory limit.
+- Ignoring what happens during a reshard. 'We'll add a node and clients just figure it out' is hand-wavy.

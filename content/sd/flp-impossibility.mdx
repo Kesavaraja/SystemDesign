@@ -1,0 +1,88 @@
+---
+slug: flp-impossibility
+title: FLP Impossibility
+level: SD
+difficulty: Expert
+tags: [consensus, distributed, theory]
+prerequisites: [cap-theorem]
+summary: Consensus is impossible in an asynchronous network with even one faulty process. The 1985 result that explains why every real consensus protocol uses timeouts.
+nextLevel:
+  - raft-consensus
+  - quorum-math
+---
+
+## The theorem, in one sentence
+
+> In an asynchronous distributed system, there is no deterministic algorithm that guarantees consensus if even one process can fail.
+
+That's it. Fischer, Lynch, Paterson proved it in 1985. It's a cornerstone of distributed-systems theory.
+
+## What the words mean
+
+- **Asynchronous**: no bound on how long a message takes. A node that doesn't respond might be dead, or it might be about to reply in an hour. You cannot tell.
+- **Deterministic**: no randomness, no probabilistic shortcuts.
+- **Consensus**: all correct processes agree on the same value. Must terminate.
+- **One faulty process**: crash-fail, not Byzantine. Even the simplest failure breaks it.
+
+The proof: an adversary that controls message delays can always construct a schedule that makes the algorithm loop forever — alternating between "about to decide X" and "about to decide Y."
+
+## Why every real system still achieves consensus
+
+FLP rules out *deterministic* consensus in *fully asynchronous* networks. Real systems relax one of those words:
+
+### Add timing assumptions
+
+If nodes have clocks and can time out, you have a "partially synchronous" network. Paxos and Raft work here. Timeouts are the escape hatch — if a response doesn't arrive by T, assume failure and retry.
+
+Consequence: timeouts are not an implementation detail, they're how consensus gets around FLP. Picking T too short → spurious failovers. Picking T too long → slow recovery.
+
+### Add randomization
+
+Randomized algorithms achieve consensus in asynchronous networks with high probability (not deterministic certainty). Ben-Or's algorithm (1983) does it with coin flips.
+
+Consequence: Byzantine fault-tolerant protocols (Honeybadger, BFT-SMaRt) use randomization.
+
+### Trust the clock
+
+Google's Spanner uses TrueTime: bounded uncertainty in physical time. Nodes know "time is between T₁ and T₂." They wait out the uncertainty, then act. Not technically evading FLP (it adds a synchrony assumption via GPS/atomic clocks), but a different compromise.
+
+## What this means for your design
+
+- **Timeouts are not configurable; they're required.** Any design that says "wait for all N nodes to respond" doesn't work — one dead node = stuck forever. Pick a quorum and a timeout.
+- **Failure detection is imperfect.** A node you labeled "failed" may just be slow. Your algorithm must handle the ex-leader coming back after the new leader is elected. (Hence terms in Raft.)
+- **Progress vs safety.** Under FLP, you can preserve safety (never two decisions disagree) but not always progress (eventually decide). Raft preserves safety absolutely; it can stall if timeouts are tuned wrong.
+
+## In an interview
+
+The interviewer asks: "Why does Raft have election timeouts?" The answer isn't "because elections take time." It's: **because FLP says you can't do consensus without timeouts**. Timeouts are how we evade the impossibility.
+
+A related question: "What if a node is slow but not dead?" Answer: You cannot distinguish them in an asynchronous network. Your timeout says "if you don't respond by T, I assume you're dead." That's FLP in operation.
+
+## Bounds you can state confidently
+
+- No consensus protocol will terminate in bounded time under adversarial scheduling.
+- With N nodes and up to F faulty, crash-tolerant consensus needs N ≥ 2F + 1 (quorum math). Byzantine needs N ≥ 3F + 1.
+- Consensus requires at least 2 round-trips in the common case (Paxos, Raft). The RTT is the theoretical floor.
+
+<ProsCons
+  pros={[
+    "Explains why every real protocol uses timeouts — not laziness, not a workaround.",
+    "Frames the quorum size: N ≥ 2F + 1 to tolerate F failures.",
+    "Clarifies the limits: you cannot guarantee both safety and progress in fully async networks.",
+    "Guides implementation: focus on safety; progress is best-effort with tuned timeouts.",
+  ]}
+  cons={[
+    "Impossibility proofs feel unactionable — 'what do I do with this?' is a fair question.",
+    "The 'asynchronous' assumption is stronger than reality (real networks have bounds), so the result is pessimistic.",
+    "Doesn't tell you *how* to pick timeouts, just that you must.",
+    "Often invoked to wave hands at complex design problems rather than engage with them.",
+  ]}
+  realWorld="Every modern consensus protocol — Raft, Paxos, Zab, EPaxos, Byzantine PBFT — explicitly deals with the FLP compromise through timeouts, leader leases, or randomization. Google Spanner's TrueTime work is explicitly motivated by sidestepping FLP by adding a (bounded) synchrony assumption. The 2013 paper 'In Search of an Understandable Consensus Algorithm' (Raft) frames its design decisions around FLP's implications."
+/>
+
+## Interview pitfalls
+
+- Reciting the impossibility without being able to say what it means for design.
+- Claiming any real algorithm 'solves' FLP. They evade it by relaxing assumptions.
+- Treating timeouts as implementation details. They're the structural response to the impossibility.
+- Confusing consensus with coordination. FLP is about *agreeing on a value*. Many coordination problems (mutual exclusion, leader election) rely on consensus; others sidestep it entirely.

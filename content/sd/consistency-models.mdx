@@ -1,0 +1,44 @@
+---
+slug: consistency-models
+title: Consistency Models
+level: SD
+difficulty: Intermediate
+tags: [distributed, replication, semantics]
+summary: Strong, causal, eventual — what every replica can promise its readers, and what it can't.
+nextLevel:
+  - database-choice-sql-vs-nosql
+  - caching-strategies
+---
+
+## The hierarchy, strictest first
+
+1. **Linearizable (strong):** Every operation looks instantaneous between its start and end. Reads always see the latest committed write. Needs consensus — slow, but intuitive.
+2. **Sequential:** All nodes agree on an order of operations, but it may not be real-time. Rare in the wild; often conflated with linearizable in interviews.
+3. **Causal:** If write A happened-before write B, every replica sees A before B. Concurrent writes may be seen in different orders. Good fit for collaborative apps.
+4. **Read-your-writes:** After you write, you see your own write. Nothing is guaranteed about other users' writes. Common with "sticky session" caching.
+5. **Monotonic reads:** Once you've seen a value, you never see an older one. Prevents the "it was there, now it's not" bug.
+6. **Eventual:** Given no new writes, all replicas converge on the same value — eventually. Says nothing about *when*.
+
+## The practical point
+
+Stronger models cost you latency and availability (consensus round-trips, quorum blocking). Weaker models cost you application complexity (your UI has to be okay with stale state).
+
+<ProsCons
+  pros={[
+    "Linearizable: trivial mental model, matches a single-node database.",
+    "Causal: supports collaboration (docs, chats) without full consensus.",
+    "Eventual: scales horizontally with no coordination overhead.",
+  ]}
+  cons={[
+    "Linearizable: slow in multi-region; needs quorum round-trips.",
+    "Causal: requires tracking dependencies (vector clocks, Lamport timestamps).",
+    "Eventual: application code sees anomalies (lost updates, read skew) unless you add convergence logic.",
+  ]}
+  realWorld="Google Spanner offers linearizable reads via TrueTime + Paxos — millisecond-resolution clocks are literally in their datacenters. DynamoDB defaults to eventual and lets you pay extra for 'strongly consistent reads' on a single-key basis."
+/>
+
+## In an interview
+
+- Default to eventual for *reads* and strong for *writes* if you can split them.
+- Name the specific anomaly you're protecting against — "read-your-writes for the user's own feed" beats "strong consistency everywhere."
+- Mention that linearizability on cross-region is a latency bomb: p99 is at least one WAN round-trip.

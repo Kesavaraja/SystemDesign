@@ -1,0 +1,190 @@
+---
+slug: crdts
+title: CRDTs — Conflict-Free Replicated Data Types
+level: SD
+difficulty: Expert
+tags: [distributed, consistency, replication]
+prerequisites: [vector-clocks]
+summary: When Chirp ran active-active across three regions, the like count drifted — each region had its own count, and whoever synced last won. CRDTs are data types whose merge function is defined mathematically, so replicas converge whatever order updates arrive.
+nextLevel:
+  - hybrid-logical-clocks
+  - quorum-math
+---
+
+Jordan Reyes spent a week staring at a spreadsheet of Chirp like counts that disagreed with themselves. Chirp had gone active-active across three regions — Virginia, Frankfurt, Singapore — and the trending-posts job was pulling numbers that changed depending on which region answered. One post showed 847 likes in Frankfurt and 831 in Singapore, with Virginia somewhere in between. The replication lag between regions was twelve seconds, and in those twelve seconds, both sides kept taking writes. Whoever's write arrived last won. Whichever lost quietly disappeared.
+
+The fix wasn't to fight the physics of the Arabian Sea. The fix was to pick a data type whose replicas were guaranteed to converge to the same answer no matter which write arrived in which order. That's a CRDT.
+
+## The promise
+
+You have N replicas. Each takes concurrent writes. Networks drop, partitions happen, replicas disconnect for hours. Eventually they reconnect and exchange their changes.
+
+**Guarantee**: all replicas converge to the same state, regardless of the order updates arrive. No merge conflicts, no "which one wins" question. Mathematics does the work.
+
+That's a CRDT: a Conflict-Free Replicated Data Type.
+
+## Why mathematics, not application logic
+
+Usually, concurrent writes to the same data produce conflicts. Someone must decide: last writer wins? merge both? ask the user? Application code.
+
+CRDTs are data types where the merge function is defined up-front and is **commutative, associative, and idempotent**:
+
+- Commutative: `merge(A, B) == merge(B, A)`. Order doesn't matter.
+- Associative: `merge(A, merge(B, C)) == merge(merge(A, B), C)`. Grouping doesn't matter.
+- Idempotent: `merge(A, A) == A`. Duplicate delivery is harmless.
+
+Given these three properties, every replica reaches the same state eventually — no coordination needed during writes.
+
+## Two families
+
+### State-based CRDTs (CvRDT)
+
+Each replica holds the full state. Periodically, replicas send their entire state to each other. On receive, merge via the type's defined function.
+
+- Simple semantics.
+- Expensive — full state transfer.
+- Good for small data (counter, set).
+
+### Operation-based CRDTs (CmRDT)
+
+Replicas send *operations*, not state. Each receiver applies operations locally.
+
+- Cheap on the wire.
+- Requires reliable, exactly-once delivery (otherwise the op applies twice).
+- Good for large data (text, documents).
+
+Real-world systems use a mix.
+
+## The canonical CRDT zoo
+
+### G-Counter (grow-only counter)
+
+Each replica has its own counter cell. Value = sum of all cells.
+
+```
+Replica 1: [5, 0, 0]  → value = 5
+Replica 2: [5, 3, 0]  → value = 8   (took ReplicaA's last state + added 3 locally)
+Replica 3: [0, 0, 7]  → value = 7   (works offline)
+
+After full sync: [5, 3, 7] → value = 15 everywhere.
+```
+
+Merge: element-wise max across cells.
+
+### PN-Counter (positive-negative counter)
+
+Two G-Counters. One for increments, one for decrements. Value = sum(P) − sum(N).
+
+Decrements as a separate counter is the trick — pure subtraction isn't idempotent.
+
+### LWW-Register (last-writer-wins)
+
+Value with a timestamp. On merge, keep the higher timestamp.
+
+- Simple. Lossy. Clock-skew-vulnerable.
+- Use with [HLC](/topic/hybrid-logical-clocks) instead of wall clock.
+
+### G-Set (grow-only set)
+
+Set with only `add`. Merge = union.
+
+### 2P-Set (two-phase set)
+
+G-Set for additions + G-Set for tombstones (removals). Element is present if in additions and not in tombstones. Once removed, cannot be re-added — the "two-phase" is the catch.
+
+### OR-Set (observed-remove set)
+
+Each add is tagged with a unique ID. Remove operates on specific IDs. Allows add → remove → add pattern.
+
+```
+Replica 1: adds "apple" (id=a1), removes id=a1
+Replica 2: adds "apple" (id=a2)
+After sync: "apple" is in the set (id=a2 was never removed).
+```
+
+The one most used in production.
+
+### RGA / Causal Tree (text editing)
+
+Text as a sequence of character insertions, each identified uniquely. Concurrent inserts resolve by causal ordering.
+
+Powers CRDT-based collaborative editors.
+
+## Where CRDTs ship
+
+### Collaborative editing
+
+- **Automerge**: JSON CRDT library. Peer-to-peer document sync.
+- **Yjs**: popular CRDT for text and rich data. Used in Figma, Linear, Zed editor.
+- **Google Docs**: historically OT, but modern approaches lean CRDT.
+
+Real-time collaboration without a central server was the CRDT revolution.
+
+### Offline-first apps
+
+Apps that work offline and sync on reconnect. Notion, Linear, Figma, Apple Notes — all rely on CRDT-like merge semantics.
+
+### Distributed databases
+
+- **Riak**: native CRDT support (counters, sets, maps).
+- **Redis CRDB** (Enterprise): multi-primary Redis with CRDT merges.
+- **Cassandra** (sort of): LWW-register semantics on timestamp columns.
+
+### Mobile sync
+
+CouchDB, PouchDB, Firebase (via Fire-Realtime) — multi-device sync with convergence.
+
+## CRDT vs OT (Operational Transformation)
+
+Both solve concurrent editing. Differences:
+
+| | OT | CRDT |
+|---|---|---|
+| Server | Central authority required | Can be peer-to-peer |
+| Merge function | Transformation function per op pair (hard to write correctly) | Built-in by data type |
+| State overhead | Minimal | Metadata per element (IDs, timestamps) |
+| Payload size | Smaller per op | Larger per op (metadata) |
+| Correctness | Easy to break under concurrent ops | Mathematical guarantee |
+
+Modern bias: CRDT for new apps, OT for Google-scale legacy.
+
+## The hidden costs
+
+### Metadata overhead
+
+Every CRDT element carries metadata — IDs, timestamps, vector clocks. A 1-character text insert might carry 20 bytes of metadata. For small text, metadata dwarfs content.
+
+### Garbage collection
+
+OR-Set tombstones live forever unless pruned. Over time, the "deleted elements" metadata exceeds the live elements. Pruning requires coordination (every replica must have seen the deletion), which brings back some of what CRDTs tried to avoid.
+
+### Semantic limitations
+
+CRDTs preserve convergence, not intent. A concurrent "set X=5" and "add 3 to X" might converge to X=5 (LWW), X=8 (merge both), or X=3 (add overrides). Each is a specific CRDT with specific semantics. "Just make a CRDT" doesn't specify what the user actually wants.
+
+### Not a replacement for transactions
+
+CRDTs give per-object convergence. Multi-object invariants (balance ≥ 0) are NOT preserved — if two replicas both decrement, both locally valid, the merged state might violate the invariant. No CRDT solves this without coordination.
+
+<ProsCons
+  pros={[
+    "Mathematically guaranteed convergence — no 'what if merge fails?' edge cases.",
+    "No central coordinator required for writes — peer-to-peer works.",
+    "Offline-first and real-time collaboration work naturally.",
+    "Deterministic: replay the same ops, get the same state.",
+  ]}
+  cons={[
+    "Metadata overhead can exceed data size for small payloads.",
+    "Garbage collection of tombstones is a recurring operational issue.",
+    "Semantic choices (LWW vs add-wins vs remove-wins) are app-specific; picking is non-trivial.",
+    "Doesn't preserve multi-object invariants — if your app needs them, you still need coordination.",
+  ]}
+  realWorld="Figma's multi-user editing is built on CRDTs (their 2019 blog post walks through the choices). Linear's local-first sync uses Yjs. Automerge powers the local-first movement (local-first.dev). Riak offered CRDT data types as first-class primitives starting in 2013 — Basho's engineering was the canonical early production CRDT work. Microsoft's Fluid Framework powers collaborative editing in Office with CRDT-flavored semantics."
+/>
+
+## Interview pitfalls
+
+- Treating CRDTs as magic. The specific CRDT you pick encodes specific business semantics.
+- Ignoring metadata cost. For small frequent updates, overhead can exceed the data.
+- Thinking CRDTs replace transactions. They solve convergence of individual objects, not multi-object invariants.
+- Reaching for CRDTs for problems that aren't about concurrent offline edits. Usually a cache + conventional DB is simpler.

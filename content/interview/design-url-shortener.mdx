@@ -1,0 +1,60 @@
+---
+slug: design-url-shortener
+title: Design a URL shortener
+prompt: Design a service like bit.ly. It takes a long URL, returns a short code (~7 chars), and redirects on GET. Target scale — 500M writes/day and 50:1 read/write ratio.
+summary: The classic. Hash vs. counter, DB choice, cache layout, and the inevitable custom-alias feature.
+references:
+  - sync-vs-async-communication
+  - caching-strategies
+  - database-choice-sql-vs-nosql
+rubric:
+  - Named the read/write ratio and sized storage before designing anything.
+  - Chose an ID strategy (counter, hash + collision, pre-generated pool) and defended it against custom aliases.
+  - Put the DB on the write path only; reads go through a cache layer with high hit rate.
+  - Handled the bot/crawler problem — click analytics are async, not inline.
+  - Mentioned a global ingestion rate limit and per-user write limits.
+---
+
+## Numbers first
+
+- 500M writes/day ≈ 5,800 writes/sec average, maybe 20k/sec peak.
+- 50:1 reads → 25k reads/sec average, hundreds of thousands peak.
+- 5 years of data at 500M/day ≈ 900B records. At 500 bytes/record, ~450 TB.
+
+These numbers tell you: it's a read-dominated system, storage is non-trivial, writes are nothing scary.
+
+## The write path
+
+1. Validate the long URL (format, length, blocked-domain check).
+2. Generate a short code — three options:
+   - **Counter + base62:** incrementing ID encoded in base62. Predictable (bad for enumerability), easy to shard. Needs a distributed counter.
+   - **Hash the URL:** `murmur3(long_url)` → base62 → take first 7 chars. Same URL maps to same short, which is a feature. Collisions need a retry strategy.
+   - **Pre-generated pool:** a job generates random codes ahead of time; writers pop one atomically. No collisions on the hot path; adds a background system.
+3. Write `(short_code, long_url, created_at, owner)` to the DB.
+4. Publish `url.created` to a stream for async systems (analytics, search).
+
+## The read path
+
+1. Look up `short_code` in cache. Hit rate should be > 95%.
+2. On miss, hit the DB.
+3. `302` redirect. Always `302`, not `301` — `301` is cached by browsers forever, which kills your analytics.
+4. Fire-and-forget a click event to the analytics pipeline.
+
+## Storage layer
+
+- **Postgres** or **DynamoDB**. Access pattern is key-value by `short_code`. Either works; Dynamo is simpler to scale past a single Postgres node.
+- Cache: **Redis** or **Memcached**, sized to hold the active hot set (~1% of URLs account for ~99% of clicks).
+- Analytics: separate column-store (ClickHouse, BigQuery). Writes land async.
+
+## The custom alias problem
+
+Users want `bit.ly/my-brand`. Now:
+- You can't use counter-based codes — custom aliases collide with them. Partition the keyspace.
+- Custom aliases are a global uniqueness check — lock on write.
+- Add a reserved-word blacklist (so nobody claims `bit.ly/admin`).
+
+## What I'd flag as risks
+
+- **Hot keys** when a shortened URL goes viral. Solve: short-TTL cache at CDN edge, not just service-side.
+- **Open redirects** — don't naively redirect to user-supplied URLs without a safelist for recent domains, or you become a phishing enabler.
+- **Enumerability** — sequential codes let scrapers walk the keyspace. Randomize or at least don't expose creation order.

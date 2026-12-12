@@ -1,0 +1,148 @@
+---
+slug: retrospective
+journey: ledger
+part: 12
+title: Five years in — what Aditi wishes she'd known on the day Mrs. Banerjee said come back Monday
+chirpMoment: "Five years and two months later. 4 billion transactions. Forty banks. SOC 2 Type II. A clean audit. The CFO of a bank Aditi has been trying to sign for eighteen months calls to say yes. Aditi writes the list she wishes someone had handed her on day one."
+---
+
+**Thursday, 11:22 AM.** The CFO's name was Mr. Rangan. He had been, for eighteen months, the one who said the bank was *reviewing the integration proposal* and would *come back with questions*. Felix had had, in total, seven lunches with him. The bank was a mid-tier scheduled commercial bank with branches across south India and a reputation for being slow and thorough, which was, by now, Aditi's two favourite adjectives.
+
+The call was short. Mr. Rangan was polite. He said that the bank's compliance and risk teams had, over the previous three weeks, reviewed Ledger's SOC 2 Type II report, interviewed Aditi and Ravi via video, examined the event-log integrity mechanism with their own cryptographers, and concluded that the integration could proceed. He named the terms, which Felix had already agreed to. He said he expected the first live transactions by the end of the quarter.
+
+He paused before hanging up.
+
+"Mrs. Rao," he said. "Can I ask you a question that is not about the contract."
+
+"Please."
+
+"Five years ago, who told you to build the audit log the way you built it? Because it is not the way most companies your size build it."
+
+Aditi was quiet for a moment. She looked at Felix across the table. Felix was looking at his tea.
+
+"Nobody told me to build it that way, Mr. Rangan. A merchant lost eighteen thousand four hundred rupees in the second month and I could not explain where it had gone. After that, I built it so I could always explain where everything was."
+
+"Hm. Thank you, Mrs. Rao. That is a better answer than most people would give."
+
+He hung up.
+
+Felix set down his tea and looked at her.
+
+"That," he said, "is the fortieth bank."
+
+"That is the fortieth bank."
+
+**1:04 PM.** The Ledger office was no longer at Startup Oasis. For two years now it had been on the second floor of a converted bungalow in Baner, with a garden that Ravi watered on Fridays and a kitchen that Felix had insisted on when they signed the lease. There were, by this point, fifty-eight people in the company, of whom nine worked directly on the platform engineering team Aditi led. Ravi had hired most of them; he had a specific interview question involving a drawing of a two-system dual-write that Aditi still thought was unfair, and which caught the right people.
+
+That afternoon, Aditi walked back to her desk and opened a new document. She titled it *What I'd Do Differently.*
+
+The cursor blinked.
+
+She had been thinking about writing this document for weeks. The SOC 2 pass had surfaced a feeling she had not been ready for when it arrived — something like relief, something like grief, something like the end of a chapter — and she had wanted to put it into words before she lost the particular angle from which she could see it.
+
+She started writing.
+
+**The month-by-month table.**
+
+She began the way Felix would have begun. With a table. Month by month, trigger by trigger, pattern by pattern. What they had actually needed, in order, and when.
+
+| Month | Trigger | Pattern that fixed it |
+|---|---|---|
+| 1 | Mrs. Banerjee's first transaction | Journal entries, idempotency keys |
+| 2 | Patel Electronics' phantom ₹18,400 | Double-entry bookkeeping |
+| 3 | Bank A's webhook retries | Idempotent consumer (processed_events) |
+| 4 | ₹60,000 nearly left twice | Verify-before-retry; exactly-once as a practice |
+| 6 | Wholesale payout to three banks | Saga pattern with compensations |
+| 11 | Bank D's historical state request | Event sourcing |
+| 14 | Dashboard vs report ₹2.3L disagreement | CQRS; projections per question |
+| 17 | SunRidge's phantom Kafka events | Outbox pattern |
+| 22 | Europe launch, 180ms writes | Per-operation consistency choice |
+| 26 | 4 AM reconciliation with Bank F | Reconciliation pipelines |
+| 42 | SOC 2 Type II audit | Cryptographic event-log integrity |
+| 62 | Bank #40 signs | — |
+
+She stared at the table for a while after it was finished. Twelve rows. Eleven patterns. Five years and two months. Every pattern she had reached for had been forced by a specific event. None of them had been built *in anticipation* of a problem; each had been built *in response* to one. If she had tried to build them all on day one, she would have built them wrong, because the shape of each was dictated by the shape of the problem that forced it.
+
+She thought about the arc. The first pattern — the idempotency key on `transaction` — had been written in defense of Mrs. Banerjee's rupee. The last one — the cryptographic hash chain — had been written to prove to an auditor what Aditi had, by then, already known for years: that she could always say, right now, where any rupee that had ever passed through Ledger was. The arc had been, in a way she had not noticed while living in it, a slow build-out of that one sentence.
+
+**Six lessons for a future engineer.**
+
+She wrote the list under the table. Short. No sub-bullets.
+
+**1. State is a projection. Events are the truth.**
+If you treat the current row as the truth, every state change throws away the past. Store the events; derive the state. The projection can be rebuilt. The event, once lost, is gone.
+
+**2. Exactly-once is a practice, not a property.**
+At-least-once delivery, idempotent application, verify when uncertain. The combination feels like exactly-once from the outside. There is no system that gives you exactly-once as a guarantee; there is only one that fakes it well, through specific, named mechanisms.
+
+**3. You cannot write atomically to two systems.**
+Every dual-write will eventually leak. The outbox pattern turns dual writes into a single write with asynchronous propagation. Any time you find yourself writing to two systems inside a function body, stop.
+
+**4. Consistency is per-operation.**
+Don't pick a global consistency setting. Pick for each query. Payouts are strong; dashboards are eventual; read-your-own-writes is session-scoped. The slider is everywhere.
+
+**5. Compensations are not inverses.**
+A refund is not the same transaction with a minus sign. It is a new, auditable business event that happens to restore an invariant. Sagas are durable state machines that coordinate forward steps and compensations, and both sides have to be idempotent.
+
+**6. Compliance is what the system itself can prove.**
+The document describes the mechanisms. The mechanisms are the controls. If the mechanisms don't exist, the document is a lie. Every control worth having makes the system actually better, not just paperwork-better.
+
+She read the list three times. She made small edits. She removed an adjective from lesson three. She tightened the first sentence of lesson six.
+
+**4:40 PM.** Mrs. Banerjee was in Pune that week. Aditi had meant to visit her shop for months. She closed the laptop, told Felix she'd be back in an hour, and took an auto from Baner to Laxmi Road.
+
+The sari shop looked the same as it had five years ago. The silk draped in the window had different patterns; the shelves held different stock; but the small steel tumbler for water was still on the counter, and Mrs. Banerjee was behind the counter, wearing a cotton sari in dark green, writing in a hardbound notebook.
+
+She looked up and smiled.
+
+"Aditi."
+
+"Mrs. Banerjee."
+
+Mrs. Banerjee closed the notebook. Aditi noticed, for the first time, that the notebook was divided into two columns. Blue ink on the left. Red ink on the right.
+
+"How is Felix."
+
+"Felix is well. He is taking over the sari shop's accounts when you retire."
+
+"I am not retiring, Aditi."
+
+"I know."
+
+"What brings you here."
+
+"I wanted to tell you that a bank in Chennai signed with us yesterday. The fortieth bank. I think about you often, because the thing you said five years ago — that nobody could tell you where your money had been — is the thing I have spent five years making sure nobody has to say about Ledger."
+
+Mrs. Banerjee was quiet for a moment. She looked at the counter. She looked at the shelves of silk. She looked at Aditi.
+
+"I will tell you something, Aditi."
+
+"Please."
+
+"I believed you that first Monday because you did not promise me you would not lose a rupee. You promised me you would know where it was. The promise was smaller. Which meant it was real."
+
+Aditi did not have a response. She thought, for a moment, about saying *thank you*, which was not the right size of thing to say. Instead she said: "Will you have a cup of tea?"
+
+"Yes. Sit."
+
+**7:22 PM.** On the auto back to Baner the sky was the color it got in Pune in October, after the monsoon left and before the winter came in — a pale, thin orange. Aditi was writing in her notebook on the shaking seat because she did not want to forget the three things she was going to add to the document when she got back to the office. The things she had not been able to say in the meeting room, the things that were not controls or patterns but which were the real thing.
+
+*Build the thing that keeps the promise, not the thing that sounds impressive.*
+
+*A merchant who trusts you is worth more than a feature. Every feature you build either grows that trust or spends it.*
+
+*The system you end up with is the sum of the honest answers you gave your merchants the week each one of them called to tell you something was wrong.*
+
+She closed the notebook as the auto turned into the Baner lane. Through the windshield she could see the second floor of the bungalow, the kitchen light on. Felix was probably making chai. Ravi would be writing in his notebook. Somewhere on a server rack in Mumbai, thirty-eight million events sat in an append-only log, each one hashed into the next, every rupee that had ever passed through Ledger traceable to a journal entry traceable to a webhook traceable to a merchant and a moment.
+
+The arc had started with a saree shop on Laxmi Road and a glass of water. It had taken five years. The system had learned to remember.
+
+## The topics that made the five years
+
+- **[Isolation levels](/topic/isolation-levels)** — the double-entry invariant that holds across every other decision.
+- **[Event sourcing](/topic/event-sourcing)** — state as a projection; events as the truth.
+- **[Saga pattern](/topic/saga-pattern)** — distributed workflows without distributed transactions.
+- **[Outbox pattern](/topic/outbox-pattern)** — one write, atomic to the database, asynchronous to everything else.
+- **[Consistency models](/topic/consistency-models)** — a slider you set per operation.
+
+The architecture is unrecognizable from week one. Every piece of it was added the week the business actually broke without it. If you are building a payments platform, start with the journal entries. Everything else will be forced on you by the specific merchant who calls at the specific hour to tell you something has gone wrong. Build the thing that keeps the promise. Keep the notebook.

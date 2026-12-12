@@ -1,0 +1,91 @@
+---
+slug: idempotent-consumer
+title: Idempotent Consumer
+level: LLD
+difficulty: Intermediate
+tags: [messaging, exactly-once, correctness]
+prerequisites: [event-driven-architecture]
+summary: A rider gets charged twice because the broker retried after a network blip. The fix is a stable key and a small dedupe table — "exactly-once effect" without any exactly-once broker.
+---
+
+A rider in Bengaluru gets charged twice for the same trip. The five services that cooperate on a Drift booking all ran correctly; the payments service received the `trip.completed` event, debited the card, and acknowledged — and then received the same event again, because the broker's retry fired after a network blip ate the ack. The ledger had no memory. Two charges, one trip, a support call, an angry tweet.
+
+The fix is a stable key, a small dedupe table, and a transaction that binds them together. That's what this page is about.
+
+## Why you need it
+
+Your broker promises **at-least-once** delivery. That means your consumer *will* see the same message twice. If processing has side effects (charge a card, send an email, increment a counter), you cannot replay blindly.
+
+"Exactly-once delivery" is marketing. "Exactly-once *effect*" is engineering. The engineering is idempotent consumers.
+
+## The pattern
+
+1. Each message has a stable **idempotency key** — usually `event_id` set by the producer.
+2. Before processing, check whether you've already handled this key.
+3. If yes: acknowledge and skip.
+4. If no: process, record the key, then acknowledge.
+
+The trick is making steps 3 and 4 atomic with the side effect itself.
+
+## Three implementations, strongest first
+
+### 1. Transactional consumer (strongest)
+
+Process the message and insert `(event_id, processed_at)` into the same database in **one transaction**.
+
+```sql
+BEGIN;
+  INSERT INTO processed_events (event_id, consumer, processed_at)
+  VALUES ($1, 'orders_service', NOW())
+  ON CONFLICT (event_id, consumer) DO NOTHING;
+  -- the ROW_COUNT tells us whether this is the first time
+  -- do the real work only if the insert actually happened
+  UPDATE orders SET status = 'paid' WHERE id = $order_id;
+COMMIT;
+```
+
+The event is "processed" iff the transaction commits. Replays hit the unique constraint and short-circuit.
+
+### 2. Compare-and-swap on a dedupe table
+
+If your side effect is in a different system (sending an email), use a two-step dance:
+
+```ts
+const inserted = await db.insertIfAbsent('processed', { event_id })
+if (inserted) {
+  await sendEmail(...)
+  await db.markCompleted('processed', event_id)
+}
+```
+
+Downside: a crash between steps leaves a dangling "claimed but not done" row. You need a janitor to retry or expire those.
+
+### 3. Natural idempotency
+
+Design the side effect itself to be idempotent:
+- Use `PUT /resource/:id` with a client-supplied id, not `POST`.
+- `UPDATE counts SET value = $absolute_value` not `value = value + 1`.
+- For charges, use Stripe's `Idempotency-Key` header.
+
+When you can get it, this is the cleanest. No dedupe table, no janitor.
+
+## The retention problem
+
+Your dedupe table grows forever. Options:
+- TTL older than your broker's max retention + safety margin. Simple, correct for most cases.
+- Partition by date, drop old partitions.
+- Bloom filter in front for the hot path, DB for the cold path.
+
+## The ordering gotcha
+
+Idempotency ≠ ordering. If messages B and C both affect the same entity and arrive out of order, deduping doesn't save you. Pair idempotency with:
+- Per-key partitioning (Kafka) so retries land on the same partition.
+- Version numbers on the entity (`WHERE version = $expected`).
+- A sequencing step at the consumer (buffer, sort, apply).
+
+## Interview-ready summary
+
+- Default: unique constraint on `event_id` inside the transaction that does the work.
+- Articulate what the key *is* (producer-assigned event id, not a hash of payload).
+- Name the cleanup strategy for the dedupe table.
+- Note that this only handles duplicates — ordering needs a separate mechanism.

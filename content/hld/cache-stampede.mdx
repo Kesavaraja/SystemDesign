@@ -1,0 +1,107 @@
+---
+slug: cache-stampede
+title: Cache Stampede
+level: HLD
+difficulty: Intermediate
+tags: [caching, concurrency, hot-keys]
+prerequisites: [caching-strategies]
+summary: A hot key expires and 10,000 requests simultaneously miss the cache. The DB catches fire. Four fixes, each with a tradeoff.
+nextLevel:
+  - hot-key-mitigation
+  - rate-limiter-token-bucket
+---
+
+## The failure mode
+
+A popular key — "homepage recommendations for anonymous users", "current trending topics" — is served from cache. At 10:00:00 the TTL expires. The next 10,000 requests, all concurrent, all miss the cache, all hit the DB, all compute the same thing, all write it back. The DB CPU jumps to 100%. Latencies spike. Users retry. More load. The stampede feeds itself.
+
+Also called **cache breakdown** (one key) or **cache avalanche** (many keys expire at the same wall clock).
+
+## Fix 1: Single-flight
+
+Only the first request fetches. Others wait for it.
+
+```ts
+const inflight = new Map<string, Promise<Value>>()
+
+async function get(key: string): Promise<Value> {
+  const cached = await cache.get(key)
+  if (cached) return cached
+
+  if (inflight.has(key)) return inflight.get(key)!   // piggyback
+
+  const p = compute(key).finally(() => inflight.delete(key))
+  inflight.set(key, p)
+  const value = await p
+  await cache.set(key, value)
+  return value
+}
+```
+
+This dedupes within one process. Across a fleet of 100 instances, you still get up to 100 concurrent fetches — one per instance. Usually that's fine; the DB can handle 100 but not 10,000.
+
+Cross-fleet single-flight needs a distributed lock (one Redis `SET NX` per key). Fast and simple; one lock per hot key, not per request.
+
+## Fix 2: Early refresh (soft TTL)
+
+Two TTLs: a soft one (e.g., 90% of hard TTL) and a hard one. A request that finds the cache beyond soft-TTL returns the stale value *and* kicks off an async refresh. Only one refresh happens per soft-TTL window.
+
+```ts
+if (cached.ageMs > SOFT_TTL_MS && lock.tryAcquire(key)) {
+  asyncRefresh(key)   // one background job
+}
+return cached.value   // always return the cached value
+```
+
+No request ever waits for a recompute. The downside: everyone sees a value up to `HARD_TTL − SOFT_TTL` stale. Usually acceptable for recommendations, trending data, counts.
+
+## Fix 3: Probabilistic early expiration (XFetch)
+
+A probability-based variant of early refresh. Each request's chance of triggering a refresh grows as the key ages:
+
+```
+should_refresh = (now - computed_at) × β × ln(random()) ≥ -ttl_remaining
+```
+
+Where β is a tuning parameter (higher = earlier refresh). Over the key's lifetime exactly one request (on average) triggers the recompute — no lock needed. Elegant, widely used in Redis libraries and the Memcached community.
+
+## Fix 4: Jitter the TTL
+
+Avalanche-specific. If you set TTL to exactly 60s on 10,000 keys at startup, they all expire at the same instant 60s later. Add jitter: `TTL = base + random(0, base × 0.1)`. The stampede becomes a trickle.
+
+Cost: 0. You should do this everywhere by default.
+
+## Which fix for which problem
+
+| Pattern | Problem it solves | Trade |
+|---|---|---|
+| Single-flight | Hot-key concurrent miss | In-process dedup only |
+| Distributed lock | Cross-fleet hot-key | One extra Redis round-trip |
+| Soft TTL + async refresh | Hot read key, staleness tolerable | Values up to `HARD-SOFT` old |
+| XFetch | Hot read key, no lock budget | Probabilistic — occasional double-fetch |
+| TTL jitter | Avalanche from aligned expiries | None — do it always |
+
+Production hot keys usually need **jitter + soft TTL + single-flight** layered together.
+
+<ProsCons
+  pros={[
+    "Cheap to implement — mostly caller-side logic, no infra changes.",
+    "Dramatically reduces DB load during cache churn — 10,000× → 1 is common.",
+    "Composes with any cache: Redis, Memcached, local LRU.",
+    "Soft-TTL variant hides the recompute entirely from user-perceived latency.",
+  ]}
+  cons={[
+    "Stale data: soft-TTL and XFetch return old values intentionally.",
+    "Single-flight inside one process does not help across a fleet without a shared lock.",
+    "Distributed locks introduce their own failure modes — lock timeout tuning, split-brain.",
+    "Debugging: during a stampede fix, monitoring shows cache hits going up and DB load going down, but if the recompute code is wrong, you cache the wrong value for everyone.",
+  ]}
+  realWorld="Facebook's TAO famously ran a soft-TTL + lease system where only one reader can hold the lease to recompute a key; others return stale. Memcached's community extended this into the 'thundering herd prevention' built into mcrouter. Instagram's 2015 outage was traced to a cache stampede on the home feed — every user hitting a cold cache on deploy. The fix was warming + jitter + single-flight."
+/>
+
+## Interview pitfalls
+
+- Saying "we'll add a mutex" without saying *where* — in-process (only helps a single instance) vs. distributed (adds one round-trip).
+- Forgetting jitter when the system warms thousands of keys at the same time (deploy, failover).
+- Thinking a longer TTL solves it. Longer TTL = less frequent stampede, but when it hits it's worse because more requests queued up.
+- Not distinguishing stampede (one key) from avalanche (many keys). The fixes differ.

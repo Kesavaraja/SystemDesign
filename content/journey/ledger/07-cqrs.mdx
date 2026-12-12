@@ -1,0 +1,99 @@
+---
+slug: cqrs
+journey: ledger
+part: 7
+title: The report that disagreed with the dashboard — and the day reads and writes stopped sharing a model
+chirpMoment: "Friday, 4:12 PM. A merchant's month-end report shows ₹2.3L less than the dashboard. The event log is correct, the merchant table is correct, but they are not the same thing. Aditi learns that one shape cannot answer every question."
+topic: materialized-views
+topics:
+  - materialized-views
+  - event-sourcing
+  - secondary-indexes
+---
+
+**Friday, 4:12 PM.** The Slack message was from a merchant named Vivek Kharbanda, who ran a chain of three sports shops in Indore. He was polite but his message was short.
+
+> **vivek@xtreme-sports**: Aditi, my month-end report came in at ₹41.7L and my dashboard just now says ₹44.0L. One of them is wrong. I'd like to know which.
+
+Aditi read the message, closed Slack, opened her laptop, and spent the next six minutes running queries.
+
+The dashboard number was derived from the live `merchant_account` table — the fast, read-every-time path that powered the admin UI and the merchant portal. It said ₹44.0L.
+
+The report number was derived from a nightly batch job that read the event log, filtered to events in the previous month, aggregated them, and wrote a row per merchant into a reporting table. It said ₹41.7L.
+
+Both numbers were legitimate. Both came from Ledger's own data. They disagreed by ₹2.3L.
+
+**4:21 PM.** Ravi came over with his notebook. Felix was on a call in the glass-walled meeting room and wouldn't be free for forty-five minutes. Aditi showed Ravi the two numbers.
+
+"Which one is right," she said.
+
+"Neither of them is wrong," Ravi said. "They are different projections. The question is which projection answers the question Vivek is asking."
+
+"He wants the balance at month-end."
+
+"Then the report should be right. Let's see what the report is actually computing."
+
+They opened the batch job's code. The job iterated events from the previous month only. Aditi saw the bug immediately: the job was summing events that *occurred* in the previous month, but it was not including the opening balance — the sum of all events prior to the month's first day. The report was treating the opening balance as zero, which meant the month-end balance was, in effect, the net change *within* the month, not the actual balance.
+
+Vivek's opening balance for the month had been ₹2.3L. His net change within the month had been ₹41.7L. His closing balance was ₹44.0L.
+
+The dashboard — which read the `merchant_account` table — was correct, because the `merchant_account` table was updated by a projection worker that processed events continuously and maintained a running total.
+
+The report — which read the event log directly — was wrong, because the reporting job had a bug in its boundary condition.
+
+"Good," Ravi said, looking at the notebook open on his lap. "This is the thing I wanted to show you today. These two code paths have been coupled by accident. They both think they are asking for *the merchant's balance*, but one uses a running projection that is correct by construction, and the other does a window computation that has to be careful about boundaries. We can fix this particular bug. But the deeper fix is to recognize that the write path and the read path are solving different problems and should not share a model."
+
+"That is the thing you were going to teach me when the event log was done."
+
+"Yes. The word is CQRS. Command Query Responsibility Segregation. It's a mouthful. The idea is three sentences."
+
+**5:04 PM.** Ravi drew, in his notebook, three things side by side:
+
+```
+command side  ──────▶  event log  ──────▶  projection workers  ──────▶  query side
+    (write)                                                                (read)
+```
+
+He explained the three sentences while he drew.
+
+"One: the command side exists to validate and record *what happened*. It writes events to the event log. Nothing else. No reads for the UI. No complicated joins. Its job is to say *yes, this is a legal state change, write it down.*
+
+"Two: the event log is the source of truth. Immutable, append-only, you already have this from last month.
+
+"Three: the query side exists to answer questions. It is built from one or more *projections* — each projection shaped to answer a specific kind of question. A balance projection is a running total per account. A monthly-report projection is a snapshot per account per month. A risk projection is a rolling count of anomalies per account per day. Each projection is its own table, its own indexes, its own shape. Each projection is derived from the event log by a worker that reads events and updates the projection."
+
+"So the merchant table becomes the balance projection."
+
+"Yes. And the reporting table becomes the monthly-report projection. And you'll have more of these — a disputes projection, a risk projection, an audit-trail projection — each one is a narrow, denormalized view optimized for the questions one audience asks. The write side never touches them."
+
+"And when the reports disagree with the dashboard, we know it is a *projection bug* — the event log is fine, the balance projection is fine, the monthly projection has a boundary condition — and we fix the projection and re-run it from the event log."
+
+"Yes. Replay the events from month start. The projection is recomputed. The report changes. The event log does not. Nothing we treat as truth was ever at risk."
+
+Aditi understood, with the sudden clarity that came when a shape she had been fighting resolved into two shapes that were actually different, why her month-end report had been wrong. She had been trying to read the event log directly as if it were a database table, and a table was the wrong tool to answer a windowed aggregation. The event log answered one question well: *what happened, in order?* Every other question needed its own projection.
+
+"Why didn't we just do this from the start."
+
+"Because at the start you didn't need to. A small system can get away with one model. The pain of two models — eventual consistency, projection lag, more code paths — is only worth paying once the questions diverge. Yours diverged four weeks ago, and this report bug is the first visible crack."
+
+**6:14 PM.** They fixed Vivek's report. The projection job was rewritten to compute `opening_balance_at_month_start + net_change_during_month = closing_balance`. The job was re-run across all merchants for the previous four months. Twelve merchants had reports with off-by-opening-balance errors, each in the range of a few thousand rupees to a few lakh. Aditi wrote an email to each merchant, cc'ing Felix, explaining the discrepancy, apologizing, confirming the corrected number, and offering to get on a call. Three merchants replied the same evening. All three were courteous. Vivek's reply was one line: *Thank you for the clear note. Please send me the corrected report.*
+
+She sent it.
+
+**9:40 PM.** Aditi sat at the kitchen counter at home with a plate of rice, dal, and a pickle her mother had sent from Nashik. She was thinking about the shape of what she had learned.
+
+Writes and reads were different problems. Writes cared about *is this change legal*. Reads cared about *how do I answer the question in front of me*. If the same model served both, reads got slower and more complicated over time, because every new query shape had to be squeezed through the write model's schema. If the models were split — with the event log as the pivot between them — writes stayed simple and reads could proliferate without touching the write path.
+
+The cost was eventual consistency. A write would hit the event log; the projection would catch up seconds later. The dashboard could, for a moment, show slightly stale data. For most of Ledger's queries, this was fine — a balance that was five hundred milliseconds behind was still correct enough for a merchant to look at. For a few queries — the ones where the user had *just* made a write and wanted to see the result reflected — Ledger would have to be careful. (A write-through cache, or a read-after-write guarantee at the API layer, or simply a *your change is being applied* message in the UI. Ravi had notes on all three.)
+
+She wrote in her notebook: *CQRS is a shape, not a technology. It is the admission that read and write have different jobs.*
+
+She did not know, as she wrote it, that the projection workers — which currently read from Postgres's own event-log table and updated projection tables in the same Postgres — would within four months need to do something else, too: publish those events to a Kafka topic so an entire analytics team at a newly-hired finance company customer could consume them. And that the moment she tried to do this — write to Postgres and publish to Kafka from the same code path — she would discover the dual-write problem, and the pattern that fixed it was called the outbox, and it would feel, when she understood it, both obvious and inevitable.
+
+## The topics that fixed this
+
+- **[Materialized views](/topic/materialized-views)** — projections as pre-computed read models, each shaped to its question.
+- **[Event sourcing](/topic/event-sourcing)** — the event log as the single source of truth; projections as derived.
+- **[Secondary indexes](/topic/secondary-indexes)** — projections generalize the same idea to arbitrary shapes beyond what B-tree indexes can express.
+
+**What broke next**: a finance company wanted every Ledger event streamed to their analytics pipeline in real time, Aditi tried to write to Postgres and publish to Kafka from the same function, and discovered that *write two systems at once* is a lie unless you have an outbox.

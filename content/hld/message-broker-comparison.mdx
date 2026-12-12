@@ -1,0 +1,149 @@
+---
+slug: message-broker-comparison
+title: Message Brokers — Kafka vs SQS vs RabbitMQ vs Pulsar vs NATS
+level: HLD
+difficulty: Intermediate
+tags: [messaging, streaming, queues]
+prerequisites: [event-driven-architecture]
+summary: Five brokers that dominate the market. Each has a specific sweet spot and ugly edge cases. Pick by workload — ordering, retention, throughput, complexity — not by brand recognition.
+nextLevel:
+  - saga-pattern
+  - change-data-capture
+---
+
+## The axes that matter
+
+- **Persistence model**: log (Kafka, Pulsar) vs queue (SQS, RabbitMQ) vs pub/sub bus (NATS).
+- **Ordering**: global, per-partition, per-key, none.
+- **Delivery semantics**: at-most-once, at-least-once, "exactly once."
+- **Retention**: hours? days? forever?
+- **Consumer model**: pull vs push.
+- **Scale**: single-digit MB/s to single-digit GB/s.
+- **Operational cost**: SaaS vs you-run-it; cluster complexity.
+
+## Kafka
+
+**The default for streaming at scale.**
+
+- **Shape**: distributed log. Topics are partitioned; each partition is an append-only file.
+- **Ordering**: per-partition only. Choose partition key = ordering domain.
+- **Retention**: configurable; typical 7 days to forever. Log compaction for latest-value-per-key.
+- **Delivery**: at-least-once by default; "exactly-once" for stream processing (Kafka Streams) within the cluster.
+- **Throughput**: 100s of MB/s per broker; GB/s across a cluster. Industry-standard for large streams.
+- **Pull-based**: consumers poll; broker does no pushing. Good for backpressure.
+
+Operational cost is real: Zookeeper (or KRaft now), partition rebalancing, consumer group coordination. A managed Kafka (Confluent Cloud, MSK) is often worth it.
+
+**Pick when**: high-throughput streaming, replayable events, event sourcing / CDC. The Netflix / Uber default.
+
+## AWS SQS
+
+**The default for AWS-native work queues.**
+
+- **Shape**: distributed queue. Pull-based. One message = one job.
+- **Ordering**: FIFO queues (lower throughput cap, 3000 msg/sec) or Standard queues (no ordering, higher throughput).
+- **Retention**: 4 days default, 14 days max. Not a stream.
+- **Delivery**: at-least-once; FIFO offers "exactly once" via deduplication IDs.
+- **Dead-letter queue (DLQ)**: built in. After N receives, message moves to DLQ.
+- **Throughput**: nearly unlimited (standard queues); scales horizontally without config.
+
+Managed service, no ops. Only on AWS.
+
+**Pick when**: background jobs, task queues, decoupling producer/consumer with modest requirements. The "ship it today" choice on AWS.
+
+## RabbitMQ
+
+**The default when routing semantics matter.**
+
+- **Shape**: message broker with rich routing (direct, topic, fanout, headers exchanges).
+- **Ordering**: per-queue.
+- **Retention**: short — RabbitMQ assumes messages are consumed quickly. Not a log.
+- **Delivery**: at-most-once by default; at-least-once with manual acks.
+- **Routing**: the main feature — one producer → multiple queues by header/topic.
+- **Throughput**: 10k-100k msg/sec per node. Lower than Kafka; higher than SQS.
+
+Mature, battle-tested, feature-rich. Clustering is possible but temperamental.
+
+**Pick when**: complex routing between producers and consumers, work queues with per-queue priorities, legacy integrations where AMQP is already present.
+
+## Apache Pulsar
+
+**The Kafka alternative that separates storage from compute.**
+
+- **Shape**: distributed log on top of BookKeeper.
+- **Ordering**: per-partition (same as Kafka).
+- **Retention**: configurable; with tiered storage (S3), retention can be years cheaply.
+- **Delivery**: at-least-once, exactly-once via transactions.
+- **Multi-tenancy**: first-class — tenants, namespaces, per-topic quotas. Kafka lacks this natively.
+- **Geo-replication**: built-in across clusters.
+- **Compute/storage split**: brokers are stateless; storage lives in BookKeeper. Easier to scale each independently.
+
+Operationally more complex than Kafka (now you run two systems) but unlocks real scalability patterns.
+
+**Pick when**: multi-tenant streaming at scale (Yahoo! built it), cost-sensitive tiered storage, geo-replication requirements.
+
+## NATS
+
+**The default for lightweight, high-throughput messaging.**
+
+- **Shape**: in-memory pub/sub (NATS Core) + persistent JetStream (persistence layer added later).
+- **Ordering**: per-stream (JetStream).
+- **Retention**: optional — pure pub/sub with no persistence, or JetStream logs.
+- **Delivery**: at-most-once (Core), at-least-once (JetStream).
+- **Throughput**: millions of msg/sec on modest hardware.
+- **Operational cost**: single binary, minimal config. Easiest to run.
+
+**Pick when**: low-latency, IoT, microservices messaging where simplicity and speed outweigh persistence needs.
+
+## The decision matrix
+
+| Workload | Pick |
+|---|---|
+| High-throughput event streaming | **Kafka** |
+| AWS-native task queue | **SQS** |
+| Complex routing, direct exchanges | **RabbitMQ** |
+| Multi-tenant streaming, geo-replication | **Pulsar** |
+| Low-latency pub/sub, IoT | **NATS** |
+| GCP-native streaming | Google Pub/Sub (Kafka-shape) |
+| Azure-native streaming | Event Hubs (Kafka-API-compatible) |
+
+## Exactly-once semantics — the asterisk
+
+Every broker claims some form of "exactly once." What they actually mean:
+
+- **Kafka**: idempotent producer + transactions = exactly-once *within Kafka-to-Kafka streams*. Does not extend to external effects (DB writes, API calls).
+- **SQS FIFO**: deduplication via `MessageDeduplicationId` for a 5-minute window.
+- **Pulsar**: similar to Kafka.
+- **At the application level**: you still need [idempotent consumer](/topic/idempotent-consumer) for external side effects.
+
+"Exactly once" is a marketing claim for the easy case. Treat the consumer as at-least-once and design accordingly.
+
+## Common traps
+
+- **Hot partitions**: Kafka's per-partition ordering + one-consumer-per-partition means a hot key saturates one consumer. See [hot-key mitigation](/topic/hot-key-mitigation).
+- **Consumer lag**: pull-based brokers let consumers fall behind silently. Monitor lag per consumer group as the primary health signal.
+- **Rebalancing stalls**: Kafka consumer group rebalance pauses all consumers for seconds. Big consumer groups → big stalls.
+- **DLQ blind spots**: a message hitting DLQ needs human review. If nobody looks at the DLQ, messages are silently lost.
+
+<ProsCons
+  pros={[
+    "Each broker has a well-documented sweet spot; matching workload to broker is a solvable problem.",
+    "Managed offerings (Confluent, MSK, SQS, Google Pub/Sub) remove operational pain for a cost.",
+    "Multi-broker architectures are normal — Kafka for streaming + SQS for jobs + Redis for ephemeral pub/sub is a common stack.",
+    "Modern brokers (Pulsar, Kafka 3+) support tiered storage to S3, cutting long-retention costs by 10×.",
+  ]}
+  cons={[
+    "Kafka's operational burden is real — Zookeeper/KRaft, rebalances, partition sizing.",
+    "SQS's 14-day retention is a hard limit; need a secondary archive for compliance.",
+    "RabbitMQ's clustering has famous split-brain modes; many teams run single-node + dedicated DLQ.",
+    "'Exactly once' marketing is misleading — application-level idempotency is still required.",
+  ]}
+  realWorld="LinkedIn built Kafka and runs it at ~7 trillion messages/day. Uber runs 50+ Kafka clusters for billing, dispatch, and analytics. Discord switched from RabbitMQ to Kafka at ~10M concurrent users because RabbitMQ couldn't keep up. Yahoo! built Pulsar; it now runs ~2M topics across their infrastructure. NATS powers Walmart's inventory system at 100k+ msg/sec per region."
+/>
+
+## Interview pitfalls
+
+- Reaching for Kafka reflexively. For a 100 msg/sec task queue, SQS is better.
+- Treating 'exactly once' as a design primitive. It isn't; application idempotency is.
+- Forgetting the DLQ story. Every queue needs one and someone watching it.
+- No story for consumer lag. Pull-based brokers let consumers fall behind silently.

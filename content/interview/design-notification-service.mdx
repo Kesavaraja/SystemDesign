@@ -1,0 +1,97 @@
+---
+slug: design-notification-service
+title: Design a notification service
+prompt: Design a system that sends transactional notifications over email, SMS, and push. Scale — 50M notifications/day. Must handle vendor outages gracefully, respect user preferences, support templates and localization, provide delivery observability.
+summary: A pipeline. Templating, routing, delivery per channel, retries, observability. The vendor-outage story is the thing most answers skip.
+references:
+  - event-driven-architecture
+  - outbox-pattern
+  - rate-limiter-token-bucket
+rubric:
+  - Treated it as a pipeline with distinct stages, not a monolith.
+  - Addressed user preference enforcement at the right stage.
+  - Named retry strategy and dead-letter path per channel.
+  - Covered vendor failover with concrete behavior.
+  - Said how you'd prove delivery to a product manager.
+---
+
+## The pipeline
+
+```
+[event source] → [intake] → [preference filter] → [renderer] → [router] → [channel workers] → [vendors]
+                                                                           ↓
+                                                                      [delivery log]
+```
+
+Each arrow is a message. Each stage is stateless (with the renderer as the exception — it reads templates). State lives in the queues and in the delivery log.
+
+## Intake
+
+Services that produce notification-worthy events don't call the notification service directly. They publish `user.event` on the event bus; an intake consumer maps events to notification intents using subscription rules (e.g. "when order.shipped → send shipping email + push").
+
+This decouples product teams from the notification service's deployment cadence.
+
+## Preference filter
+
+Before rendering, apply user preferences:
+- Opted out of marketing? Drop.
+- Quiet hours? Delay.
+- Preferred channel order? Push first; if not delivered in `X` minutes, email.
+
+Preferences are read-heavy. A dedicated store (DynamoDB or Postgres) with a local in-service cache.
+
+## Renderer
+
+- Templates stored in a template repo (immutable, versioned).
+- Localization keys per template.
+- Render in a sandbox (never eval user input).
+- Output: `{ channel, recipient, subject, body, metadata }`.
+
+Rendering failures go to a template-error queue, not to the user.
+
+## Router
+
+Chooses the vendor for each channel:
+- Email: SendGrid primary, SES backup.
+- SMS: Twilio primary, MessageBird backup.
+- Push: APNs/FCM (no backup — platform constraint).
+
+Routing is a per-channel policy, hot-reloadable. Vendor selection is influenced by:
+- Current health (circuit breaker state)
+- Cost tier for the recipient region
+- Deliverability history for the recipient's domain
+
+## Channel workers
+
+Per-channel workers pull from a per-channel queue (so one slow channel doesn't block the others). Each worker:
+1. Submits to vendor.
+2. On success: write `delivery.sent` event.
+3. On vendor rejection (bad address): write `delivery.failed`. Don't retry — it's a permanent fail.
+4. On vendor transient error: exponential backoff, max N tries, then dead-letter.
+
+## Vendor outage story
+
+Circuit breaker per vendor. If error rate > threshold or latency > ceiling, break:
+- Fail over to backup vendor.
+- Alert on sustained failover (this is a cost signal).
+- When primary recovers (via periodic probe), slow-start traffic back.
+
+Across the pipeline, in-flight messages accumulate in the per-channel queue during an outage. Absorb bursts — don't cap queue size tightly.
+
+## Idempotency
+
+Every notification intent has a stable `notification_id`. Vendor submission includes it in the vendor-specific idempotency header where supported. Our own delivery log dedupes on it. If the pipeline double-publishes, the user doesn't see it twice.
+
+## Observability
+
+- Per-stage metrics: in, out, failures, latency.
+- Per-vendor dashboards: success rate, latency, cost.
+- Per-template analytics: open/click rates (for email/push).
+- End-to-end trace from source event → delivered. Every message carries `notification_id` for grepping.
+
+## What I'd flag
+
+- **User blast radius** on a config mistake. Add dry-run + soft-launch (1% ramp).
+- **Burst from a single event** (new feature announcement to 10M users). Rate-limit the intake to protect vendors.
+- **Compliance** (CAN-SPAM, GDPR, TCPA). Preference enforcement is table stakes. Audit log of deliveries is often a legal requirement.
+- **Cost tracking** per team / per feature. Attribution matters when email bills are five-figure monthly.

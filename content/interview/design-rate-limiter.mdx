@@ -1,0 +1,74 @@
+---
+slug: design-rate-limiter
+title: Design a distributed rate limiter
+prompt: Design a rate limiter sitting in front of a public API. 100k RPS, must enforce per-API-key and per-IP limits, must survive a Redis node failure, must return correct HTTP semantics.
+summary: Token bucket on Redis is the answer. The depth is where you put it, how you make it HA, and the edge cases.
+references:
+  - rate-limiter-token-bucket
+  - caching-strategies
+rubric:
+  - Picked a specific algorithm and stated what it allows/rejects.
+  - Placed the limiter correctly in the request path (edge or service, not both without thought).
+  - Addressed Redis availability — replication, failover, fail-open vs fail-closed.
+  - Returned correct HTTP (429 with Retry-After) and said what to do on burst.
+  - Named composition — per-API-key + per-IP + global.
+---
+
+## Algorithm
+
+**Token bucket.** Capacity `C` for burst, refill rate `R` for sustained. The math is lazy — compute refill on each access using monotonic time. Fine details in the [token bucket LLD](/topic/rate-limiter-token-bucket).
+
+Why not fixed window? Boundary abuse (2× allowance across the boundary). Why not sliding log? Memory-heavy at 100k RPS. Why not sliding window counter? It's a solid alternative; token bucket wins on burst clarity.
+
+## Placement
+
+Three layers, in order:
+
+1. **CDN edge** (Cloudflare, AWS WAF): coarse IP-level limits to shed abusive traffic cheaply. Does not know API keys.
+2. **API gateway** (Envoy, Kong): per-API-key limits. Has the context. Fails cheap.
+3. **Service** (per-endpoint, in-code): fine-grained limits for expensive operations ("this endpoint is 1 req/sec per key").
+
+Do not put all enforcement in one layer. Each layer protects the next.
+
+## Storage
+
+**Redis** with the Lua script from the token-bucket LLD page. One round-trip per check. Atomic. 100k RPS is 100k Redis ops — a single reasonably-sized Redis can handle it.
+
+### HA
+
+- **Primary + replica + Sentinel** or **Redis Cluster**. Failover in seconds.
+- **Fail-open or fail-closed?** If Redis is unreachable, you must decide: allow all traffic (fail-open, risk abuse) or reject all (fail-closed, risk outage from your own limiter).
+- Pragma: fail-open with an aggressive local fallback (in-process token bucket per instance). The local bucket is pessimistic — each instance assumes it's alone and limits to `C_total / N_instances`. Over-limits briefly during outages.
+
+## HTTP semantics
+
+- Allowed: let through, add headers: `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`.
+- Rejected: `429 Too Many Requests` + `Retry-After` in seconds + same headers.
+- Never silently throttle. Silent throttling looks like a buggy backend to the client.
+
+## Composition
+
+For a single request:
+
+```
+if !global_limit.allow(): 429
+if !per_ip_limit.allow(ip): 429
+if !per_api_key_limit.allow(key): 429
+if !per_endpoint_limit.allow(key, endpoint): 429
+proceed
+```
+
+Order matters: cheapest check first (global is a single counter), most specific last. Each uses its own Redis key; one Lua call per bucket (or a batched Lua script if you want one round trip total).
+
+## Edge cases
+
+- **Clock skew** across limiter instances → use Redis's `TIME` for monotonic time, or server-side timestamps only.
+- **Hot keys** (one abusive key). Redis sharding by key handles the worst case; a single hot key stays on a single shard but that shard can still do millions of ops/sec.
+- **Burst at boundaries** — token bucket avoids this by design; don't regress to fixed window.
+- **Retries** — a 429 shouldn't be retried by middleware without respecting `Retry-After`. Document it.
+
+## What I'd flag as risk
+
+- Enforcing at only one layer. The API key leak is in front of every outage.
+- Not logging rejects. You need to tell abuse from overload.
+- Not having a per-key kill switch. Sometimes you need to drop one key to zero RPS, now.

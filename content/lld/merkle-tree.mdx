@@ -1,0 +1,187 @@
+---
+slug: merkle-tree
+title: Merkle Tree
+level: LLD
+difficulty: Expert
+tags: [data-structures, hashing, replication]
+prerequisites: [consistent-hashing]
+summary: A binary tree of hashes. Compare two large datasets in O(log N) comparisons instead of O(N). The structure powering git, blockchain, and anti-entropy replication in Dynamo-style databases.
+nextLevel:
+  - lsm-tree
+  - quorum-math
+---
+
+## The pitch
+
+You have two replicas of a dataset — each has 1B records. The network briefly partitioned; now you want to know what differs. Naive approach: send the entire dataset, compare. 1B records = unusable.
+
+Merkle tree approach: send the top-level hash. If it matches, the datasets are identical — zero records compared. If it differs, descend into the subtrees, comparing hashes at each level. Only diverging branches transfer actual data.
+
+O(log N) comparisons find the exact differences in two large sets. That's the whole trick.
+
+## The structure
+
+```
+                         Root hash
+                     H(H_L || H_R)
+                       /         \
+                  H_L            H_R
+              H(H_LL||H_LR)   H(H_RL||H_RR)
+                /   \             /   \
+           H_LL   H_LR         H_RL   H_RR
+            / \     / \         / \     / \
+          d1 d2  d3 d4        d5 d6  d7 d8   ← leaves = data item hashes
+```
+
+- Leaves: hashes of individual data items.
+- Internal nodes: `H(child_left || child_right)`.
+- Root: single hash summarizing the entire tree.
+
+A change to any leaf cascades: its hash changes, parent's hash changes, ..., root hash changes.
+
+## Comparing two trees
+
+```
+1. Exchange root hashes.
+   Equal?    → datasets identical, done.
+   Different? → continue.
+
+2. Exchange children of root.
+   For each child pair, if hashes differ, recurse.
+
+3. At leaf level, exchange actual data for leaves that differ.
+```
+
+If two trees of 1M leaves differ in 10 leaves, comparison:
+- 1 root comparison + ~20 internal comparisons (log₂ 1M) × 10 branches = ~200 hash comparisons.
+- Transfer: 10 actual data items.
+
+Orders of magnitude less bandwidth than "transfer everything."
+
+## Implementation sketch
+
+```ts
+type Hash = string
+
+class MerkleTree {
+  private leaves: Hash[]
+  private tree: Hash[][] = []
+
+  constructor(data: Buffer[]) {
+    this.leaves = data.map(sha256)
+    this.build()
+  }
+
+  private build() {
+    let level = this.leaves
+    this.tree.push(level)
+    while (level.length > 1) {
+      const next: Hash[] = []
+      for (let i = 0; i < level.length; i += 2) {
+        const left = level[i]
+        const right = i + 1 < level.length ? level[i + 1] : left  // duplicate on odd
+        next.push(sha256(left + right))
+      }
+      level = next
+      this.tree.push(level)
+    }
+  }
+
+  root(): Hash {
+    return this.tree[this.tree.length - 1][0]
+  }
+
+  // Proof that `leaf_index` is in the tree, given root
+  proof(leafIndex: number): Hash[] {
+    const path: Hash[] = []
+    let idx = leafIndex
+    for (let depth = 0; depth < this.tree.length - 1; depth++) {
+      const sibling = idx ^ 1  // flip last bit
+      path.push(this.tree[depth][sibling] ?? this.tree[depth][idx])
+      idx >>= 1
+    }
+    return path
+  }
+}
+```
+
+The `proof` method is the other killer feature: produce a O(log N) proof that a specific leaf is in the tree, verifiable from just the root hash.
+
+## Where Merkle trees ship
+
+### Git
+
+Every commit's SHA is a Merkle root over the commit tree (commit → root tree → subtree → file blobs). `git fetch` compares roots; descends only where they differ. That's why fetching deep history is still fast even for huge repos.
+
+### Blockchain
+
+Bitcoin, Ethereum, and every cryptocurrency: the block header contains a Merkle root over transactions. Light clients can verify "this transaction is in this block" with a proof the size of `log N` hashes, without downloading the full block.
+
+### Cassandra, DynamoDB, Riak — anti-entropy
+
+Replicas periodically compare Merkle trees of their data ranges. Only diverging ranges get full data compared and repaired. Essential for the "eventually consistent" guarantee.
+
+### IPFS, Dat, Sync services
+
+Content-addressable storage uses Merkle trees to deduplicate and verify integrity.
+
+### Certificate Transparency
+
+Every TLS certificate issued is appended to a public Merkle log. Anyone can prove a certificate is (or isn't) in the log.
+
+## Variants
+
+- **Merkle+Patricia Trie** (Ethereum): combines Merkle tree with a radix tree for key-value lookup. Supports membership proofs for sparse keys.
+- **Sparse Merkle Tree**: fixed-size tree where most leaves are empty. Non-membership proofs are O(log N).
+- **Verkle Tree**: polynomial commitments instead of hash, smaller proofs. Ethereum's proposed upgrade.
+- **Binary vs k-ary Merkle trees**: k > 2 reduces depth but increases per-node data. Trade based on comparison vs proof-size requirements.
+
+## Performance characteristics
+
+- **Construction**: O(N) hashes to build.
+- **Root recomputation on 1 change**: O(log N) hashes.
+- **Compare two trees**: O(d × log N) where d = differing leaves.
+- **Proof of membership**: O(log N) hashes to transmit.
+- **Verification of proof**: O(log N) hash computations.
+
+The log N appears everywhere — that's the reason it's a tree, not a flat list.
+
+## Building blocks vs full product
+
+Merkle trees are rarely the whole system — they're the skeleton. Around them:
+
+- **A storage layer** that produces the leaves (SSTables in Cassandra, blobs in Git, transactions in Bitcoin).
+- **A sync protocol** that uses the tree to minimize transfer.
+- **A verification layer** that accepts hashes and proofs from untrusted peers.
+
+The tree itself is small code; the surrounding system is where the complexity lives.
+
+## Common pitfalls
+
+- **Second preimage attack**: in a naive Merkle tree, intermediate nodes and leaves have the same hash format. An attacker can present an intermediate node as if it were a leaf. Fix: prefix each type (`0x00` for leaves, `0x01` for internal). Bitcoin got this wrong initially.
+- **Unbalanced trees**: odd leaves at a level — duplicate the last one, or handle specially. Choose and stick with it.
+- **Hash choice**: SHA-256 or BLAKE2. MD5 and SHA-1 are broken. Weak hashes let an attacker forge Merkle proofs.
+- **No proof-of-non-membership** in basic trees. Need sorted leaves or a sparse tree variant.
+
+<ProsCons
+  pros={[
+    "O(log N) comparison between large datasets — the key enabler for anti-entropy at scale.",
+    "O(log N) proof of membership — essential for trustless verification (blockchain, CT).",
+    "Changes cascade predictably — ideal for change detection without scanning.",
+    "Structure is simple; implementations fit in ~100 lines of code.",
+  ]}
+  cons={[
+    "Rebuilding the tree on bulk changes is O(N); batching helps but doesn't eliminate.",
+    "Hash collision attacks are a correctness concern; weak hashes = broken system.",
+    "Second-preimage protections are easy to forget; implementations get this wrong.",
+    "Proofs are O(log N) hashes — not tiny for huge N; Verkle trees improve this at the cost of math complexity.",
+  ]}
+  realWorld="Git's content-addressable store is a Merkle tree; the entire version-control model falls out of it. Bitcoin and Ethereum built financial systems on top of Merkle proofs. Cassandra's anti-entropy repair uses Merkle trees per token range — essential for keeping replicas in sync over time. Certificate Transparency logs let anyone audit the CA ecosystem via Merkle proofs. IPFS makes CID (content identifier) = Merkle root of the data."
+/>
+
+## Interview pitfalls
+
+- Thinking Merkle trees solve consistency. They detect differences; reconciliation is still the application's problem.
+- Using MD5 or SHA-1. Those are broken.
+- Forgetting the second-preimage attack. Prefix leaves and internals differently.
+- Overlooking rebuild cost on bulk writes. Incremental update is the right model for a live system.

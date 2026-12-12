@@ -1,0 +1,36 @@
+---
+slug: enterprise-multi-tenancy
+title: Multi-tenancy for an enterprise contract
+scenario: Chirp's first Fortune 500 contract needs isolation, compliance, and data residency.
+journeyRef: chirp:multi-tenancy
+level: L6
+duration: 45 min
+---
+
+## The setup
+
+Chirp is 24 months in. A pharmaceutical company wants to deploy Chirp internally — 40,000 employees, strict compliance, data must stay in-region. Priya forwards you the RFP and says one word on the call: *"design."*
+
+The sales commit is 90 days. Sana — the SRE lead — joins the call. She has questions that aren't in the RFP.
+
+> *"Can one tenant's slow query take down another tenant? Can one tenant's data land in another tenant's backup? Can we isolate a noisy-neighbor tenant without redeploying?"*
+
+## What a strong answer covers
+
+- **Isolation tier ladder.** Not every tenant needs the same isolation. Define three tiers: shared-schema (free/small), shared-cluster-dedicated-schema (mid), dedicated-cluster (enterprise). The pharma contract is tier 3. Explain *which resources* are shared or isolated at each tier — compute, storage, network, keys.
+- **Data residency.** Separate control plane from data plane. Control plane (auth, billing, admin) can be global. Data plane (posts, user data, attachments) lives in-region. Tenant metadata records which region holds the data plane. Route at the edge based on tenant → region mapping.
+- **Noisy-neighbor protection.** Per-tenant rate limits at the edge. Per-tenant quotas on expensive operations (search, export, API). Cell architecture: each cell holds N tenants; one cell failing doesn't take out others. Move a hot tenant to its own cell without a redeploy.
+- **Secrets and keys.** Per-tenant encryption keys (envelope encryption with a per-tenant DEK, rotated regularly). BYOK is a tier-3 question — design for it even if not required day one.
+- **Observability per tenant.** Every log line, metric, and trace carries a tenant_id. Dashboards filter by tenant. Billing feeds off the same pipeline.
+- **DR per residency zone.** RPO/RTO stated explicitly. Backups stay in-region or go to a specific partner region. No cross-region bleed.
+- **Compliance posture.** SOC 2, HIPAA, GDPR — which the contract requires, which it doesn't. Audit log is a first-class service, not a tail on the request logger.
+
+## Probing questions
+
+- A pharma employee posts something that mentions a controlled substance. Does moderation cross the tenancy boundary?
+- One of your 40 tenants hits a critical bug that needs a hot-patch. How do you deploy to just them?
+- The pharma tenant wants a six-month retention policy; another tenant has indefinite retention. Where does this knob live?
+
+## One-line hint
+
+Decide which layer the tenant_id enters the system at — the edge, the auth service, or the database — and the rest of the design snaps to that choice.

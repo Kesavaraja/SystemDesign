@@ -1,0 +1,116 @@
+---
+slug: weekend-mvp
+journey: ledger
+part: 1
+title: The weekend MVP — one merchant, two banks, one transaction
+chirpMoment: "Saturday afternoon in a Pune co-working space. Aditi writes a payments backend because Mrs. Banerjee lost ₹8,400 and spent eleven days getting it back. First transaction: ₹1,200 for a silk blouse."
+---
+
+**Saturday, 2:42 PM.** The ceiling fan at Startup Oasis — the co-working space above a pharmacy on FC Road in Pune — turned at speed two because speed three made the printouts on the table flap. Aditi Rao was sitting at the long table by the window with a paper notebook open to a page that said, in black ballpoint:
+
+> **BEGIN;**
+> `INSERT INTO merchant_wallet SET balance = balance - 1200 WHERE id = 7;`
+> `INSERT INTO payout_queue ...`
+> **COMMIT;**
+
+She had been staring at it for fifteen minutes. Across the table, Felix Chen — who had, until six weeks ago, been a chartered accountant at a mid-tier audit firm in Mumbai — was reading a book called *Patterns of Enterprise Application Architecture* and sipping a chai so slowly it had gone cold twice.
+
+"You've been quiet," Felix said, without looking up.
+
+"I'm thinking about Mrs. Banerjee's rupee."
+
+"The eight thousand four hundred one."
+
+"Yes."
+
+Mrs. Banerjee ran Banerjee Silks and Sarees on Laxmi Road, three stops down the bus route from Startup Oasis. She was sixty-three, wore her hair in a single plait, and had, five weeks earlier, sold a bridal silk sari to a customer in Nashik for ₹8,400 paid through a payments provider Aditi was not going to name. The money had been debited from the customer's account. It had not arrived in Mrs. Banerjee's account. Mrs. Banerjee had spent the next eleven days on the phone, forwarded between the provider's support line and her bank, listening to hold music, writing emails to a `support@` alias that returned a ticket number and nothing else. On day eleven the money arrived. Nobody explained what had gone wrong.
+
+That Thursday, Aditi had sat on a stool in the sari shop drinking a tiny glass of water from a steel tumbler, and Mrs. Banerjee had said, in Marathi: *they lost it for eleven days and then found it again, and nobody could tell me where it had been.*
+
+Aditi had written in her notebook, on the bus home: *a payments provider should always be able to say, right now, where your money is.*
+
+That was the product.
+
+**3:14 PM.** She opened the terminal. Felix had closed his book and pulled his chair around to her side of the table, which meant he was about to say something she needed to hear.
+
+"Tell me the schema," he said.
+
+"Two tables. `merchant` has an id, name, and balance. `transaction` has an id, merchant_id, amount, timestamp, status."
+
+"And when a customer pays?"
+
+"We insert into `transaction` with status `pending`. We call the bank's API. When the bank confirms, we update status to `completed` and increment the merchant's balance."
+
+Felix was quiet for a long moment. He had a way of being quiet that was not uncomfortable but which Aditi had learned, in six weeks, to interpret as *that is going to cause a problem, and the problem will have a name, and when I'm ready I will tell you what it is.*
+
+"What if the bank's API is slow?" he said.
+
+"We wait."
+
+"What if we crash while waiting?"
+
+"We... don't crash."
+
+"What if we do."
+
+Aditi looked at the terminal. She looked at her notebook. She looked at the ceiling fan, which was still turning at speed two.
+
+"Then," she said, "the transaction is stuck at `pending`, and we don't know whether the bank saw it, and we don't know whether to retry."
+
+"Yes," Felix said. "That is the first problem. There are others. Keep going."
+
+She kept going. She wrote `CREATE TABLE merchant` on her laptop, four columns, a primary key on id. She wrote `CREATE TABLE transaction`, nine columns — she had added `idempotency_key` after Felix made a face — with a UNIQUE index on `(merchant_id, idempotency_key)`. She wrote a Flask handler called `POST /transactions` that took a merchant id, an amount, and an idempotency key, and did the following, in exactly this order:
+
+1. Open a Postgres transaction.
+2. `SELECT * FROM transaction WHERE merchant_id = $1 AND idempotency_key = $2 FOR UPDATE`.
+3. If a row existed, return its current state. (Same key, same answer.)
+4. If not, INSERT a new row with status `pending`.
+5. COMMIT the Postgres transaction.
+6. Then — outside the database transaction — call the bank.
+7. When the bank responded, open a second Postgres transaction. UPDATE the row's status to `completed` or `failed`. UPDATE the merchant's balance if completed. COMMIT.
+
+Felix watched over her shoulder. "Why two transactions?"
+
+"Because the bank call is slow and I don't want to hold a Postgres row lock for three seconds while a network call runs."
+
+"Good."
+
+"But now I have a window. Between step 5 and step 7, if we crash, the row is stuck at `pending` and the bank doesn't know us."
+
+"Yes. We'll fix that in a moment. But we'll be able to find it, because it's in the database."
+
+That was, Aditi realized later, the first design principle of Ledger: *every state transition is in the database before we ask anyone else what they think.* She wrote it on the back page of her notebook in capital letters so she would not forget it.
+
+**4:27 PM.** Felix took the laptop and wrote the second half. The reconciliation loop. Every sixty seconds a worker scanned for transactions that had been `pending` for more than thirty seconds, called the bank's `GET /payment/:id` endpoint, and resolved them. If the bank said *completed*, the worker updated the row and credited the merchant. If the bank said *failed*, it marked the row failed. If the bank said *not found*, the worker reconciled the transaction as `failed` with a note. If the bank timed out, the worker left the row for the next loop.
+
+"This is at-least-once," Felix said. "The bank may complete the payment before we know. That's fine for now because of the idempotency key — we'll never double-charge. But at some point we'll have a merchant whose row says completed and whose money hasn't arrived, and that will be a worse day than today."
+
+"We'll see it."
+
+"We'll see it."
+
+**6:02 PM.** They deployed to a $12/month DigitalOcean droplet running Postgres and the Flask app on the same box, because the budget was six hundred rupees a month and that was what a payments platform cost at the beginning. Aditi walked down Laxmi Road to the sari shop. She told Mrs. Banerjee, in a sentence she had practiced twice on the walk, that they had built something that might be ready in a month and asked whether she'd be willing to be the first merchant. Mrs. Banerjee looked at her over her glasses.
+
+"How much will you cost me?"
+
+"Nothing, for the first year."
+
+"And if you lose a rupee?"
+
+Aditi was prepared for this. "If we lose a rupee, we will be able to tell you, within thirty seconds, where it is."
+
+Mrs. Banerjee considered this. She adjusted a silk draped over the mannequin in the window.
+
+"That is not what you were supposed to say," she said. "You were supposed to say you will not lose a rupee."
+
+"I don't want to lie to you."
+
+Mrs. Banerjee smiled. It was a small smile, but the smile of a woman who had been lied to by eleven years of vendors.
+
+"Come back on Monday."
+
+**Monday, 11:13 AM.** The first transaction. A woman from Baner had paid ₹1,200 for a silk blouse. The Ledger handler returned `completed` in 2.1 seconds. The bank webhook, when it fired twelve minutes later, found the row already resolved and left it alone — because of the idempotency key. Mrs. Banerjee's balance, visible on the dashboard Aditi had built that morning, read `₹1,200.00`.
+
+Felix bought samosas to celebrate. Aditi stood at the window of the co-working space and watched the fan turn at speed two and thought: *there are a hundred failure modes and we have accounted for perhaps three of them.* She wrote in her notebook: *the next problem will be a merchant whose dashboard says one thing and whose bank account says another.*
+
+She did not know, as she wrote it, that it would happen on a Tuesday six weeks from now, to an electronics merchant in Andheri, for exactly ₹18,400, and that the number would not add up to ₹18,400 in any ledger they held.

@@ -1,0 +1,32 @@
+---
+slug: notification-fanout
+title: Notification fan-out — peak outbound load
+prompt: A product launches a feature announcement to all 100M users via email and push. The notification service rate-limits outgoing calls to vendors — SendGrid email at 1,000/sec, APNs push at 20,000/sec. Estimate time to drain the queue, and peak queue size if intake rate from the trigger event is 500k/sec.
+expectedRange: Email drain ~28 hours, push drain ~1.4 hours, peak queue ~100M each
+category: throughput+scheduling
+hints:
+  - Drain time = total messages / vendor rate.
+  - Peak queue = intake rate × time until vendor consumes = everything that piles up before vendor pulls.
+---
+
+## Reference working
+
+**Drain time**
+
+- Email: 100M / 1,000/sec = **100,000 sec ≈ 28 hours**
+- Push: 100M / 20,000/sec = **5,000 sec ≈ 1.4 hours**
+
+**Peak queue size**
+
+- Intake rate (500k/sec) dumps 100M messages in **200 seconds**
+- During those 200s, email drained only 200k, push drained 4M
+- Peak email queue: **~99.8M messages**
+- Peak push queue: **~96M messages**
+- At ~500 bytes per queued notification, the **email queue alone is ~50 GB** in memory/Redis.
+
+## What strong answers add
+
+- Call out that broadcasting 100M notifications in one shot is an anti-pattern — ramp the intake over hours.
+- Flag that vendor rate limits are the binding constraint, not your own system.
+- Note that a sticky queue (per-recipient dedup, 24h window) stops a retry storm from re-queuing everything.
+- Backpressure design: the intake rejects new events if queue > threshold, or writes them to a "deferred" bucket for later drain.

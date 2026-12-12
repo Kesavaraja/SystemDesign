@@ -1,0 +1,116 @@
+---
+slug: strong-consistency-tradeoffs
+journey: ledger
+part: 9
+title: 180ms across the Mediterranean — and the day Aditi learned to pick her consistency
+chirpMoment: "Thursday, 3:08 PM. The European launch adds a Frankfurt read replica. Merchants in Lisbon complain the dashboard is slow. A compliance officer in Berlin complains the dashboard is wrong. Both are correct. Aditi has to pick."
+topic: consistency-models
+topics:
+  - consistency-models
+  - linearizability-vs-serializability
+  - pacelc-theorem
+---
+
+**Thursday, 3:08 PM.** The European launch had, on paper, been easy. Ledger was by now a mature product. The event log, the outbox, the CQRS split — all of this had been built. For Europe, they added one Postgres read replica in Frankfurt, pointed read traffic from European merchants at it, kept all writes going to Mumbai, and called it done. Merchants in Lisbon and Berlin and Milan could sign up, onboard, process payments. The latency on reads, from Europe, had dropped from two-and-a-half seconds (reading across the Arabian Sea) to forty milliseconds (reading from Frankfurt). Aditi had felt, for a week, that she had gotten away with something.
+
+The complaints began on Monday. By Thursday there were two of them and they could not both be fixed.
+
+The first complaint, from a cooperative in Lisbon called Casa de Doces: *the dashboard is slow after I make a payment.* The second complaint, from a compliance officer at a logistics company in Berlin: *the dashboard shows a balance that is wrong by a specific amount for about one minute after every payout, and if I check during that minute I get the wrong number, and I need to trust the dashboard during audit windows.*
+
+Aditi read them both in the same hour. She understood them both.
+
+Casa de Doces was writing to Mumbai (over 180ms of network) and then reading from Frankfurt (40ms, but from a replica that lagged the primary by anywhere from 50ms to 2 seconds depending on the write pressure). When they processed a payment and immediately refreshed the dashboard, the dashboard's read landed on a replica that had not yet replicated the write. The number they had just caused was not yet visible to them. If they waited a few seconds, it appeared. From their perspective: *the system is slow.*
+
+The Berlin compliance officer was reading from Frankfurt during an audit. A payout settled; the write happened in Mumbai. For a brief window — until the replica caught up — Frankfurt's view of the account balance was stale by exactly the payout amount. She was reading during that window. From her perspective: *the system is wrong.*
+
+The same mechanism. Two different failure modes. Two users. Two legitimate complaints.
+
+**4:14 PM.** Aditi wrote Ravi a message. *I think I have a CAP problem.*
+
+Ravi replied: *You have a PACELC problem. I'll be at your desk in ten.*
+
+He came over with his notebook and a chai. He drew, on the whiteboard, two lines, with a bar between them:
+
+```
+IF there is a Partition:  Available  |  Consistent
+ELSE                      Latency    |  Consistency
+```
+
+"CAP," he said, "is what you know. If the network partitions — a WAN link dies between Mumbai and Frankfurt — you have to pick either availability or consistency. You can't have both.
+
+"PACELC adds a sentence: *even when there is no partition*, you have to pick either latency or consistency. If you want strong consistency across a wide area, you pay for it in latency on every read. If you want low latency, you accept weaker consistency on some reads.
+
+"You cannot escape this. There is no system that is both low-latency and strongly consistent across a 180-millisecond link. The best you can do is pick, per-operation, which one you want."
+
+"Per-operation."
+
+"Per-operation. That is the move. You don't pick for the whole system. You pick for each query."
+
+**4:52 PM.** They drew the matrix.
+
+Operations where Aditi wanted *strong consistency and accepted the latency*:
+- Payout initiation. When someone presses a button to pay ₹10L out, Ledger must read from the primary. The merchant will wait 180ms. That's fine.
+- Balance display during audit windows. The compliance UI should always read from the primary and present the authoritative number, with a small latency badge.
+- Refund processing. Same as payouts.
+
+Operations where Aditi wanted *low latency and accepted the staleness*:
+- The general merchant dashboard. The balance can be stale by up to two seconds in exchange for a snappy page. Ninety-nine percent of the time, nobody notices.
+- Transaction list pages. Same.
+- Reports and analytics. These are already async batch — stale by hours, which is fine.
+
+Operations where Aditi wanted *read-your-own-writes*, which was a weaker guarantee than global strong consistency:
+- Immediately after a payment is processed by a merchant, the dashboard they're looking at *should* reflect it, even if other merchants' dashboards don't need to.
+
+Ravi tapped the third row. "This is the subtle one. Read-your-own-writes is a session-level guarantee. The merchant who caused the write should see the write on their next read, even if other merchants reading at the same moment would still see the stale value. You can implement it by routing the next read for that session to the primary, for a short window after a write."
+
+"How short."
+
+"Until the write has replicated to the local replica. Postgres has a function for this — `pg_last_wal_replay_lsn` on the replica compared to the LSN the write returned on the primary. Or you can be approximate: after a write, pin that session's reads to the primary for, say, three seconds. Enough for the replica to catch up in the normal case."
+
+"And during a partition — if Mumbai is unreachable from Frankfurt?"
+
+"Reads from the Frankfurt replica continue — stale. Writes fail, because the replica is read-only. Casa de Doces cannot process a payment during the partition. They can see their dashboard. The compliance officer in Berlin sees her dashboard but with a banner that says *last synced at T*. That's the availability-consistency trade during a partition, chosen per-operation."
+
+**6:30 PM.** They shipped the changes over the following week.
+
+For the Casa de Doces case: a new header, `X-Ledger-Read-Preference: strong`, that could be set per-request. The default for the merchant dashboard was `eventual`, which routed to the local replica. The dashboard code was updated so that for three seconds after a successful write, subsequent reads from that session's browser sent `strong`, which routed to the primary. The merchant now saw their own write immediately. Other merchants' writes still took the eventual path.
+
+For the Berlin compliance case: the compliance UI set `strong` on every read. Dashboards in that UI loaded 180ms slower, which was acceptable. The compliance officer could, during an audit, trust that the numbers were authoritative. A small badge in the corner said *authoritative read — direct from primary.*
+
+For the partition case: the system-health page was updated to show, in real time, whether reads from the current region were landing on the primary or the replica, and how stale the replica was in seconds. Merchants who cared could see. Merchants who didn't care continued to not care.
+
+**Friday evening.** Ravi and Aditi were on the phone with Priya Varadarajan at Bank D, who was reviewing the architecture changes as part of their European compliance process. Priya asked one question.
+
+"When the Frankfurt replica is sixty seconds behind — which happened last Tuesday for three minutes — and a merchant's compliance officer loads the dashboard with strong reads, what do they see?"
+
+"They see the authoritative number. The read is routed to Mumbai. Their page loads in three hundred milliseconds instead of forty, but the number is correct."
+
+"And the merchant who is not using strong reads — who is on the normal dashboard?"
+
+"They see a slightly stale number. They may, for sixty seconds, see a balance that lags the primary. If they refresh, they will still see the stale number until the replica catches up."
+
+"That is acceptable. If you had told me the stale window could be an hour, that would not have been acceptable. Sixty seconds, labelled, is fine."
+
+Aditi exhaled. Ravi made a small satisfied noise.
+
+**9:46 PM.** Aditi sat at her kitchen table with a plate of rice and thought about what had become of the clean sentence from Part 1: *a payments provider should always be able to say, right now, where your money is.* The sentence was still true. But *right now* had become a parameter. For the money paths that mattered — payouts, refunds, audit queries — *right now* meant *authoritative, from the primary, at 180ms if you're in Europe.* For the money paths that didn't — a dashboard refresh, a monthly chart — *right now* meant *within the last few seconds, from a replica near you, at 40ms.*
+
+The things she now understood:
+
+- Consistency and latency were on a slider, not an on/off switch.
+- The slider had to be set per-operation. There was no global setting that was right for every query.
+- Read-your-own-writes was the weakest useful guarantee that made most dashboards feel correct without paying the global-consistency tax.
+- Labels mattered. A user told *this is a slightly stale number* trusted the system more than one who was silently handed one.
+- Availability during partitions was itself a per-operation choice: reads could stay available (stale), writes could not.
+
+She wrote in her notebook: *strong consistency is a cost you pay by the read. Charge it where it matters.*
+
+She did not know, as she wrote it, that one month from now a bank in Bangalore would call her because their end-of-day reconciliation — the batch job that compared Bank's record of money moved to Ledger's record of money moved — had come up ₹14L short, and that the reason would not be in Ledger's live system at all, but in a pipeline Aditi did not yet have, called reconciliation, which had to compare state across systems that did not agree on the shape of a day.
+
+## The topics that fixed this
+
+- **[Consistency models](/topic/consistency-models)** — the menu of guarantees, from eventual to linearizable, and when each is the right pick.
+- **[Linearizability vs serializability](/topic/linearizability-vs-serializability)** — the two words that get conflated; the difference matters at the per-key, per-transaction level.
+- **[PACELC theorem](/topic/pacelc-theorem)** — the second half of the sentence: *even when there is no partition, latency vs consistency is a slider.*
+
+**What broke next**: Ledger's end-of-day batch reconciliation with a Bangalore bank came up ₹14L short, and Aditi discovered that comparing state across systems requires a reconciliation pipeline — not just a diff script — because the two systems don't even agree on when a day begins.

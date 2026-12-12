@@ -1,0 +1,83 @@
+---
+slug: real-time
+journey: chirp
+part: 8
+title: How Chirp built the real-time layer (SSE and WebSockets)
+chirpMoment: Year 2. The product team wants the timeline to update live. "No refresh. New chirps just appear." The engineering reality — 4M DAU holding connections — is its own system.
+topic: real-time-delivery-patterns
+topics: [real-time-delivery-patterns, websockets-at-scale, consistent-hashing]
+---
+
+The product team came back from their offsite with one slide.
+
+It was black. In the middle of the black slide, in a font Maya did not recognize, were two words: *no refresh.* Below that, smaller: *new chirps just appear.*
+
+"That's it?" Priya said.
+
+"That's the whole deck."
+
+Maya had brought her laptop to the meeting because she already knew what the answer was and she wanted to be able to pull up the number quickly. She did now. "Four million daily active users," she said. "If ten percent are online at any given moment, that's four hundred thousand open TCP connections. No single box holds four hundred thousand connections. That's a fleet. That's its own architecture."
+
+The head of product, whose name was Joon, blinked twice.
+
+"So… can we?"
+
+"Yes." Priya was already drawing on the whiteboard. "It's a quarter. Maybe more. But yes."
+
+Joon left the meeting looking like a man who had just been told a thing was both expensive and possible, which was his favorite kind of news.
+
+## The protocol argument
+
+Priya and Darius spent a week on protocol. Maya stayed out of it until the Thursday standup, when Darius put a two-column table on the screen that she realized she agreed with, at which point she said so, which ended the debate.
+
+Timeline live-updates were one-way. Server pushed, client received. No client-to-server traffic on that channel. That was **SSE** — Server-Sent Events. The browser had a native `EventSource` object that reconnected on its own. It worked through CDNs and CORS without ceremony. The per-connection state was cheaper than WebSocket, which mattered when you were about to have four hundred thousand of them.
+
+Direct messages were different. Two users typing to each other. Typing indicators. Interactive. That was **WebSocket**, bidirectional, where the real scaling conversation was going to happen, and where Priya had been reading the industry post-mortems most intently.
+
+Notification badge counts rode on the SSE channel. Infrequent, one-way, already open.
+
+"So two fleets," Maya said.
+
+"Two fleets."
+
+"Wonderful."
+
+## The SSE fleet, which was the easy one
+
+The SSE service was a small Node app that did exactly one thing: hold an HTTP connection open and push lines down it when the right Redis pub/sub channel fired. Each instance held 50,000 connections after the tuning. Nginx buffering off, Linux `somaxconn` tuned, the Node event loop watched like it owed them money.
+
+New posts flowed into Redis. Each SSE instance subscribed to `chirp:user:{follower_id}` for every follower it currently held. When the publisher sent a post, the right instances pushed the event down the open streams to the clients.
+
+Four million concurrent connections needed eighty SSE instances at steady state. Autoscaling triggered on connection count, not CPU — a lesson Darius had learned from writing a nasty little watcher that woke him up at 4 AM once with a fleet that was at 2% CPU and completely saturated.
+
+Maya watched the first day of rollout from the Narwhal room. The graph she cared about was *publish-to-delivery latency* — the time between a post being written and the SSE event arriving at the farthest client. At steady state it was 80 milliseconds, globally. She stared at the graph for twenty minutes. Eighty milliseconds was the time it took her brain to register that her finger had moved. People watching Chirp were going to see posts arrive at approximately the speed of thought.
+
+## The WebSocket fleet, which was the hard one
+
+DMs needed routing. If Maya was online on instance 12 and Priya was online on instance 47, a DM from Maya to Priya had to hop across instances. Which instance held which user had to be knowable.
+
+The naive answer was a central routing table, which Priya refused to build because it was going to be the thing that failed in the middle of some Tuesday night. Instead they used **consistent hashing**: `hash(user_id) % N` picked the instance. Sticky sessions at the load balancer kept a user on the same instance for the life of their connection. When an instance died, only `1/N` of users got re-hashed to a new instance — not all of them. That `1/N` property was the entire reason for using consistent hashing at all.
+
+The reconnect story was the ugly middle of it. A user's phone went into a tunnel, came back out, and the WebSocket client reconnected — possibly to a different instance. Any messages sent to that user during the tunnel had to still be delivered. Darius built a buffer in Postgres (not Redis — he wanted durability) keyed by `user_id`, retention 72 hours, cleared on acked read. Clients on reconnect asked *what did I miss since epoch N* and got it back as a drained firehose.
+
+Maya thought about her Post-it. *If this fails, what fails with it?* The SSE fleet going down meant timelines stopped updating in real time, but the app still worked — users could pull-to-refresh and see new posts. The WebSocket fleet going down meant DMs stopped. One was tolerable. The other was the product. She asked Darius to add a client-side fallback where DMs would poll if the WebSocket couldn't reconnect within thirty seconds. A worse experience, but not a dead one. He pushed the PR the next morning.
+
+## The deploy that took forever
+
+The first full deploy of the SSE fleet took forty-seven minutes.
+
+The second one took forty-nine.
+
+The problem wasn't the deploy. The problem was that every rolling restart dumped 50,000 clients at once, and if you did that to eighty instances sequentially, four million clients reconnected in waves that overlapped and crashed the newly-restarted instances under the thundering herd.
+
+Priya wrote the fix on a Sunday. Client-side reconnect jitter. On disconnect, wait a random `0–30` seconds before reconnecting. The herd flattened into a smooth trickle. Deploys now took forty-nine minutes but didn't page anyone.
+
+The right metrics for this system, Maya realized, were nothing she'd ever dashboarded before. Request rate was meaningless; there weren't really requests, just connections. The real numbers were *connection count*, *reconnect rate*, and *publish-to-delivery latency*. She rebuilt the real-time dashboard with those three panels on top. Anything else, further down.
+
+## The topics that fixed this
+
+- **[Real-time delivery patterns](/topic/real-time-delivery-patterns)** — the push vs pull vs SSE vs WebSocket vs WebRTC decision tree.
+- **[WebSockets at scale](/topic/websockets-at-scale)** — per-instance limits, sticky routing, reconnect stories.
+- **[Consistent hashing](/topic/consistent-hashing)** — how Chirp pinned users to DM instances so that an instance death only affected `1/N` of them.
+
+**What broke next**: an email arrived from a Fortune 500 company. The subject line was *Chirp Enterprise?* The body had three words highlighted in yellow — *isolation, compliance, residency* — and Priya read it twice before saying anything.

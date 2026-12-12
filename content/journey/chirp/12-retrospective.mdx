@@ -1,0 +1,113 @@
+---
+slug: retrospective
+journey: chirp
+part: 12
+title: Three years in — what Maya wishes she'd known
+chirpMoment: Year 3 retro. 50M events/day, 4M DAU, 12 engineers, three regions. Maya writes the list she wishes someone had handed her on day one.
+---
+
+The Series B closed on a Thursday. By Saturday morning Maya was in her kitchen with a coffee going cold in a mug her roommate had bought her as a joke two years earlier. The mug said *PROBABLY A FEATURE.* She had meant to replace it and never had.
+
+Her laptop was open. The document she had started titled *What I'd Do Differently* was still just the title. The cursor had been blinking there for twenty minutes.
+
+Priya walked in through the back door without knocking — she lived three blocks away and had, at some point last year, started treating Maya's kitchen as an extension of Narwhal. She was carrying a bag of bagels.
+
+"Writing?"
+
+"Trying."
+
+"For?"
+
+"Me, mostly. Also for the next person who gets hired three months from now and tries to figure out why we built things in the order we did."
+
+Priya sat across from her and bit into a bagel. Through a mouthful: "Start with the list. The list is the thing."
+
+## The list, which Maya had been avoiding writing because it was going to be shorter than she'd imagined
+
+She started typing. Not with a header. Just a table. Month by month, trigger by trigger, pattern by pattern. What they had actually needed, in order, and when.
+
+| Month | Trigger | Pattern that fixed it |
+|---|---|---|
+| 1 | First HN spike | [CDN + edge cache](/topic/cdn-architecture) |
+| 3 | Power users' slow timelines | [Secondary indexes](/topic/secondary-indexes) |
+| 6 | 100K users, power-user latency | [Fan-out on write (hybrid)](/topic/fan-out-write-vs-read) |
+| 9 | Viral hashtag | [Hot-key mitigation](/topic/hot-key-mitigation) |
+| 12 | 1:47 AM notification outage | [Circuit breakers](/topic/circuit-breaker) + [bulkheads](/topic/bulkhead-isolation) |
+| 18 | Postgres > 300GB | [Sharding](/topic/sharding-strategies) + [zero-downtime migrations](/topic/zero-downtime-migrations) |
+| 24 | Live timelines product bet | [SSE + WebSockets](/topic/real-time-delivery-patterns) |
+| 30 | First enterprise contract | [Multi-tenancy](/topic/multi-tenancy) + [secrets](/topic/secrets-management) + [DR](/topic/backups-and-dr) |
+| 33 | APAC + EU growth | [Multi-region](/topic/multi-region-active-active) + [CRDTs](/topic/crdts) |
+| 36 | Six consumers of post events | [Event-driven](/topic/event-driven-architecture) + [outbox](/topic/outbox-pattern) + [idempotency](/topic/idempotent-consumer) |
+
+She stared at the table for a while after she finished it. Priya leaned over her shoulder to read it, chewing.
+
+"You know what's not there."
+
+"I know what's not there."
+
+Microservices. Kubernetes. Service mesh. Istio. Event sourcing. GraphQL federation. Serverless. The patterns that got taught first in every system design interview Maya had ever sat in, on either side of the table. None of them had made the table. They hadn't been the lever Chirp's actual problems needed.
+
+"Not that we wouldn't have reached for them," Priya said. "We just never did, because the real problem was something else."
+
+"And when we did reach for things that *were* on the list," Maya said, "it was always because a specific thing was on fire. Not because we read about it."
+
+"That's the sentence."
+
+Maya wrote the sentence down.
+
+*Nothing on this list came early. Every one came because a specific real problem demanded it.*
+
+## The six things, which took her all afternoon to write
+
+She wrote them for the imaginary engineer who was going to inherit a product someday and want to know what to reach for and when. Priya had gone back home around noon. The kitchen was quiet except for the fridge, which hummed on the same C-sharp Maya had noticed the day she'd moved in.
+
+**One. Postgres gets you much further than you think.**
+
+Single primary, one read replica, careful indexes. This handles seven-figure DAU for most workloads. Chirp ran on exactly this configuration until month 18. The urge to reach for Cassandra or DynamoDB at month three is almost always wrong. Postgres is a very good database. The things it can't do — true horizontal scale, cross-region active-active — are *also* things you don't need yet.
+
+**Two. Add the pattern the week it earns its keep, not before.**
+
+Every pattern is a tax paid forever. The circuit-breaker library that saved Chirp at 1:47 AM in month 12 would have been pure cost at month 3. Boring code on one box is a valid architecture for its stage. You can always add the pattern when the pain shows up. You can't always undo a pattern you added too early.
+
+**Three. Boring tech the team knows beats exciting tech by a wide margin.**
+
+Chirp's whole stack was choices Priya had been making for years. Nginx, Postgres, Redis, Node for a thin API layer. No new runtime, no new paradigm. The team's shared understanding of their stack is a scaling asset no architecture diagram captures. Every exciting tech decision Maya had watched from the outside, at other startups, had cost those teams more than it saved.
+
+**Four. Observability before scale.**
+
+Maya had built the four-signals dashboard in the week after an outage. If she were starting again, she would build it in the first month. The dashboard shortens every incident. The dashboard also hires the engineers who care about the things it measures — every candidate Chirp interviewed after month 12 had asked about it in their loop. It's not a nice-to-have; it's the thing that makes every later pattern debuggable.
+
+**Five. Write the post-mortem.**
+
+Public, honest, specific. The 1:47 AM post-mortem had hired Darius. Six more had hired Jordan. Three had hired Sana. It costs a day. It also forces the team to actually understand what happened, which is the more important thing. Teams that don't write post-mortems retell the same incident in distorted form at every retro until the knowledge is lost.
+
+**Six. Design for *this* order of magnitude.**
+
+At 10,000 users, don't architect for 10 million. At 10 million, don't architect for 100 million. You will be wrong about which parts matter. Build what you need now with clean seams so you can replace pieces when the pressure actually arrives. The seam is more valuable than the solution.
+
+## The part Maya didn't write down
+
+She closed the document. It had six bullets, one table, two short paragraphs of framing. She sent it to Priya, who sent back the single word *yes* and then, five minutes later, *also i stole your bagels sorry.*
+
+The part Maya didn't write down was the one that kept circling around her. The night at 1:47 AM in month 12, in her hoodie, at the kitchen counter, when she had sat there and realized that *posts should never have been able to care whether notifications worked.* That moment had not been in the list. It had been the beginning of everything on the list.
+
+The Post-it on her monitor at the office was now four years old and curling at the corners. She had replaced it twice, out of principle, with a fresh copy with the same handwriting. *If this fails, what fails with it?* Every architecture decision Chirp had made since that night had been, in some private way, an answer to that question. The circuit breakers, the bulkheads, the shard, the CRDTs, the outbox. All of them were variants of *this fails, nothing else fails with it.*
+
+She thought of Ben, the Sydney user with the border collie, who had filed the ticket about 240ms. Ben did not know about CRDTs. Ben did not know that his likes were being handled by a G-Counter whose sub-counter in ap-southeast-2 incremented locally and summed globally, so that a Pacific transit degrade would never lose his like. Ben just knew that Chirp was no longer slow.
+
+The entire point of architecture, Maya had decided, was for Ben to not have to know.
+
+## The question for you
+
+Whatever you're building right now: which of these have you reached for already? Which ones are you reaching for that your real traffic doesn't yet justify?
+
+The interview version of *senior engineer* is someone who can describe all these patterns. The actual version is someone who knows when each one is premature. The two are not the same answer, and the gap between them is where most of the real work of this job lives.
+
+## Keep going
+
+- Continue with **[Drift — a rideshare app from one city to five countries](/journey/drift)** — a different product, a different cross-section of the same patterns. You will meet different characters. You will recognize some of the shapes.
+- Or jump to any topic in the **[curriculum](/curriculum)** and go deep on the one you reached for this week.
+
+That's Chirp. One developer, three years, four million daily active users, fifty million events a day, three regions. Every wall, named. Every pattern, earned.
+
+The coffee in the mug on Maya's kitchen counter was long cold. She poured it out, washed the mug, dried it, and set it back on the shelf. Then she opened her laptop and, because it was still only Saturday afternoon and there was nothing else she needed to do, she started writing the next thing.

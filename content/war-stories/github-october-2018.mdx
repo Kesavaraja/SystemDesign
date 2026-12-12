@@ -1,0 +1,51 @@
+---
+slug: github-october-2018
+title: GitHub October 2018 — 24 hours of degraded service
+date: 2018-10-21
+company: GitHub
+impact: 24h 11m of degraded service. Writes blocked for hours. Data loss avoided but millions of users saw stale state.
+summary: A 43-second network partition between East-Coast datacenters flipped the MySQL cluster to a split-brain that took 24 hours of careful manual recovery to resolve safely.
+preventedBy:
+  - cap-theorem
+  - consistency-models
+  - outbox-pattern
+tags: [replication, partition, mysql, orchestrator]
+---
+
+## What happened
+
+GitHub ran a MySQL cluster with a primary in US-East and a replica in a different US-East facility. An Orchestrator (automated failover controller) watched replication health.
+
+At 22:52 UTC, a routine maintenance window caused a 43-second network partition between the two facilities. Orchestrator saw the primary as unreachable and promoted the replica. Writes started landing on the new primary.
+
+43 seconds later, the network healed. But now there were two primaries, each with writes the other hadn't seen. Orchestrator's conservative design refused to auto-reconcile — correctly — and paged humans.
+
+The humans then spent 24 hours:
+1. Deciding which primary to keep.
+2. Extracting the divergent writes from the other one.
+3. Replaying them carefully, one application at a time.
+4. Validating business invariants (issue numbers, PR numbers, star counts) didn't go backwards.
+
+Reads worked throughout. Writes were blocked for hours. No data was lost.
+
+## Why it broke
+
+1. **Automated failover with a timer too short.** 43 seconds of unreachability was treated as a dead primary. For most workloads, that's fine. For a write-heavy replicated DB with asynchronous replication, it's a split-brain trap.
+2. **Asynchronous replication across sites.** The old primary had writes the replica hadn't received when it got promoted. Both were authoritative; neither was complete.
+3. **No fencing.** The old primary wasn't told to stop accepting writes. It kept accepting them from applications that could still reach it.
+
+## What would have prevented it
+
+- **Longer failover threshold** or human-in-the-loop promotion for cross-site switches. The cost of 30 seconds of unavailability < the cost of 24 hours of split-brain recovery.
+- **Synchronous replication or quorum writes** for the data where correctness matters. See [CAP theorem](/topic/cap-theorem) — this is the classic CP vs AP choice; GitHub chose AP implicitly and paid for it.
+- **Fencing tokens.** When a new primary is elected, every client gets a monotonically increasing epoch. The old primary's writes are rejected because they carry a stale epoch.
+- **An append-only write log in front of MySQL** — an [outbox](/topic/outbox-pattern) or a Kafka ingest stream — so that during a partition, writes accumulate in a durable queue and apply to the surviving primary in order. Losing writes is recoverable; divergence is not.
+
+## The interview lesson
+
+When you design multi-site replicated state, say out loud:
+1. **What's the failover trigger?** Time-based automation is the risk; name the threshold and justify it.
+2. **What does "primary" mean after a partition?** How does the system prevent two primaries at once (fencing, leases, consensus)?
+3. **What's the replication lag budget?** Writes that haven't replicated when the primary fails are either lost or need manual recovery. Which is acceptable?
+
+Always more time under reduced availability than under inconsistency. You can recover from the first by waiting. You can't recover from the second except by lots of humans.

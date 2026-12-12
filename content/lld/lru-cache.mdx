@@ -1,0 +1,169 @@
+---
+slug: lru-cache
+title: LRU Cache — O(1) implementation
+level: LLD
+difficulty: Beginner
+tags: [data-structures, caching, memory]
+prerequisites: [caching-strategies]
+summary: Hash map + doubly-linked list. The one LLD problem that shows up in every interview loop, with a canonical implementation worth memorizing cold.
+nextLevel:
+  - cache-stampede
+  - probabilistic-counters
+---
+
+## The requirements
+
+- `get(key)` — returns value if present, moves key to "most recent". O(1).
+- `put(key, value)` — inserts or updates. If capacity exceeded, evict the least-recently-used entry. O(1).
+- Bounded capacity, operator-settable.
+
+Hash map alone gives you O(1) lookup but no order. Linked list alone gives you order but O(N) lookup. The trick is both, wired together.
+
+## The data structure
+
+```
+Hash map: key → node
+
+Doubly-linked list of nodes, in MRU-to-LRU order:
+  head ⇄ [k1] ⇄ [k5] ⇄ [k2] ⇄ ... ⇄ [k9] ⇄ tail
+         MRU                           LRU
+```
+
+- Hash map: key → pointer to the list node.
+- Doubly-linked list: each node holds `(key, value, prev, next)`.
+- On access: unlink the node, insert at head. O(1).
+- On eviction: remove the node before tail, delete from map. O(1).
+
+The node stores the key *and* the value, because eviction needs the key to remove from the hash map.
+
+## The implementation
+
+```ts
+class LRUCache<K, V> {
+  private capacity: number
+  private map = new Map<K, Node<K, V>>()
+  private head = new Node<K, V>(null!, null!)  // sentinel
+  private tail = new Node<K, V>(null!, null!)  // sentinel
+
+  constructor(capacity: number) {
+    this.capacity = capacity
+    this.head.next = this.tail
+    this.tail.prev = this.head
+  }
+
+  get(key: K): V | undefined {
+    const node = this.map.get(key)
+    if (!node) return undefined
+    this.moveToFront(node)
+    return node.value
+  }
+
+  put(key: K, value: V): void {
+    const existing = this.map.get(key)
+    if (existing) {
+      existing.value = value
+      this.moveToFront(existing)
+      return
+    }
+    const node = new Node(key, value)
+    this.map.set(key, node)
+    this.insertAtFront(node)
+    if (this.map.size > this.capacity) {
+      const lru = this.tail.prev!
+      this.unlink(lru)
+      this.map.delete(lru.key)
+    }
+  }
+
+  private moveToFront(node: Node<K, V>): void {
+    this.unlink(node)
+    this.insertAtFront(node)
+  }
+
+  private insertAtFront(node: Node<K, V>): void {
+    node.next = this.head.next
+    node.prev = this.head
+    this.head.next!.prev = node
+    this.head.next = node
+  }
+
+  private unlink(node: Node<K, V>): void {
+    node.prev!.next = node.next
+    node.next!.prev = node.prev
+  }
+}
+
+class Node<K, V> {
+  constructor(public key: K, public value: V) {}
+  prev: Node<K, V> | null = null
+  next: Node<K, V> | null = null
+}
+```
+
+Sentinel head and tail nodes remove the need for null checks on first/last operations. The code stays clean.
+
+## The alternative — Java's LinkedHashMap
+
+Java ships this exact data structure for free:
+
+```java
+new LinkedHashMap<K, V>(capacity, 0.75f, true) {   // true = access-order
+  protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+    return size() > capacity;
+  }
+}
+```
+
+In an interview, this is the "I know this is built in" flex after you implement the data structure. In production code, use the standard library.
+
+## Thread-safe LRU
+
+The code above is not safe for concurrent use. Three options:
+
+1. **Single lock around every operation.** Simplest; scales to one thread.
+2. **Per-bucket locks on the hash map + list lock.** Complex, scales better.
+3. **Segmented LRU.** N independent LRU caches, keys hashed to one. Linear scalability; evicts per segment, so per-segment LRU isn't global.
+4. **CLOCK or CLOCK-Pro algorithms.** Approximate LRU, lock-free. What most production caches actually use.
+
+For a serious cache (not an interview), reach for Caffeine (Java) or Moka (Rust) — implements the W-TinyLFU algorithm, orders-of-magnitude better hit rate than LRU.
+
+## LRU variants
+
+- **LRU-K**: evict based on K-th-to-last access, not just most recent. Catches scan-resistant access patterns.
+- **2Q**: two queues — a probationary FIFO and a protected LRU. New items enter FIFO; promote to LRU on second access. Resists one-shot scans.
+- **LFU**: by frequency, not recency. Good for stable popularity distributions.
+- **Clock / Clock-Pro**: approximate LRU, lock-free, O(1). What Linux's page cache uses.
+- **W-TinyLFU** (Caffeine): windowed admission + frequency sketch. Current state of the art for application caches.
+
+LRU is the default. Reach for a variant when the access pattern shows the weakness LRU has: scan-heavy workloads (Clock-Pro), long-tail popularity (W-TinyLFU), or unstable patterns (2Q).
+
+## Common bugs
+
+- **Forgetting to move to head on `get`.** The cache still works but eviction order is wrong.
+- **Updating `put` without moving to head.** Updated entries age like LRU, which is usually wrong.
+- **Using the hashmap's value directly without the list.** Hashmap-only LRU is a common shortcut; it fails capacity enforcement when size exceeds.
+- **Off-by-one on capacity.** Insert, then check eviction. Not the reverse (insert into a full cache without evicting first is a bug waiting to surface).
+- **Sentinel vs null head/tail.** With null, every operation has conditionals. With sentinels, the code is uniform.
+
+<ProsCons
+  pros={[
+    "O(1) for both get and put — the asymptotic theory meets the implementation.",
+    "Cold start is simple — new entries at head, oldest evicted.",
+    "Fits the access patterns of most apps (recent items matter most).",
+    "Composes with TTL — an entry can be evicted by TTL even if it's not the LRU.",
+  ]}
+  cons={[
+    "Scan-hostile: a single large scan evicts everything useful.",
+    "Thread-safety requires locks that fight scalability — single global lock = contention under write-heavy load.",
+    "No frequency awareness: a key accessed 1000× loses to one accessed 1× more recently.",
+    "Doubly-linked list has poor cache locality — each node is a pointer chase.",
+  ]}
+  realWorld="Redis's `maxmemory-policy allkeys-lru` uses a sampled LRU (looks at 5 random candidates, evicts the oldest) — exact LRU would be too expensive for in-memory use. Linux's page cache uses Clock-Pro (approximate LRU). Memcached uses exact LRU with per-slab lists. Caffeine (Java) and its clones in Go/Rust ship W-TinyLFU — the modern best-in-class choice for application caches."
+/>
+
+## Interview pitfalls
+
+- Reaching for an array/list and claiming O(1) — array shifts are O(N) on eviction.
+- Hashmap only, no list. 'How do you know which to evict?' kills this approach.
+- Forgetting the sentinel nodes. The resulting code is full of null checks and bugs.
+- Not noting that the standard library has LRU built in. The interviewer wants to see you can implement it *and* know when not to.

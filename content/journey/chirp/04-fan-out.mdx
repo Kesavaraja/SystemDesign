@@ -1,0 +1,115 @@
+---
+slug: fan-out
+journey: chirp
+part: 4
+title: How fan-out-on-write unblocked Chirp at 100K users
+chirpMoment: Month 6, 100K users. Maya hires her first engineer, Priya, who takes one look at the timeline query and says a single word. "Instagram?"
+topic: fan-out-write-vs-read
+topics: [fan-out-write-vs-read]
+---
+
+Priya's second day, 2:04 PM. They were in the new office — *office* was generous, it was a one-room sublet with two desks and a window that opened onto a dumpster — and Priya had the timeline endpoint open on her monitor and had been quiet for seven minutes.
+
+Maya, from her own desk, trying to be casual: "So. First impressions."
+
+Priya didn't look up. She tapped the trackpad twice. She re-ran a query. She said one word.
+
+"Instagram?"
+
+Maya blinked. "Sorry?"
+
+"Have you solved the Instagram problem yet."
+
+**The Instagram problem.** Maya had read the blog post. Everyone had read the blog post. It was the post every social app eventually ran into, the one that said: *at some point, "query the posts of everyone this user follows" becomes the most expensive thing you do, and you have to decide whether you're pulling the timeline on read or pushing posts into timelines on write.*
+
+She knew the post. She had not been thinking about the post. She had been thinking about month six as a kind of plateau after the HN spike and the power-user index fix and the welcome-email bug that had kept her up for a weekend. A hundred thousand users. Twelve thousand daily actives. Timeline queries fast enough — for now. She had told herself, in the quiet moments, that she had maybe one more order of magnitude before the architecture needed real attention.
+
+Priya looked over her shoulder. "I ran your timeline endpoint for the top hundred power users. Median follow count in that group is two thousand one hundred. Median p50 latency is one-twenty milliseconds. Median p99 is eight hundred. Your index saved you from the sequential scan. It did not save you from the fan-in."
+
+Maya walked over. On the screen was a scatter plot Priya had made in the ninety minutes since she had arrived. Follow count on the x-axis. Timeline latency on the y-axis. The cloud of points was roughly linear. More follows, slower load. The slope was mild for most users and brutal for the top one percent.
+
+"They're your most engaged users," Priya said. "And their experience is getting worse the more they use the product. You're punishing the people who love it most."
+
+Maya felt the floor of her understanding of the system shift slightly.
+
+"OK," she said. "So."
+
+"So. Fork in the road." Priya pulled out a notebook. She was going to draw. Maya had learned, in two days, that Priya drew on paper, not whiteboards, because paper was quieter and you could throw it away.
+
+Priya drew two boxes side by side. In the left box she wrote *pull on read*. In the right, *push on write*.
+
+"Pull on read is what you have. User loads timeline, you go fetch everyone-they-follow's recent posts, you sort, you return twenty. Beautiful. Simple. The read is expensive and proportional to follow count. A user following fifty is fine. A user following five thousand is suffering."
+
+She tapped the right box.
+
+"Push on write. Someone posts. At the moment of the post, you fan the post *out* into every follower's precomputed timeline. Reads become O of one — you just look up the user's timeline, which is a materialized list. Writes become expensive, proportional to follower count. A user with fifty followers writing a post is fifty tiny inserts. Which is fine."
+
+"What about a user with fifty thousand followers."
+
+"Great question. Hold that thought."
+
+**Priya drew a third thing.** A line between the two boxes, labeled *the hybrid*. She drew it emphatically.
+
+"At Twitter's scale, pure push doesn't work. A celebrity posting to fifty million followers would be fifty million writes. At your scale today, pure push is fine for the median user. Pure pull is what's hurting your power users. The answer is both."
+
+Maya pulled up a chair.
+
+"Fan-out on write for ordinary accounts. Threshold is somewhere — you can tune it. Let's say ten thousand followers. Below ten thousand, when you post, we push into every follower's timeline. Median follower count on Chirp today is about forty. Each post is forty inserts into a precomputed structure. Trivial.
+
+"Fan-out on read for the celebrities. Above ten thousand followers, their posts stay in a per-author bucket. Their followers' timeline-builder pulls those celebrity posts in at read time. Which sounds slow, but a follower of, say, four celebrities, is doing four extra lookups — bounded, tiny, cached — not thousands."
+
+"The celebrity's follower is making one extra query per celebrity they follow, at timeline-load time."
+
+"Right. And most users follow a handful of celebrities, not thousands. The merge is cheap at read because the pull set is small."
+
+Maya looked at the notebook. She could *see* the architecture rearrange in her head. It was the first time, since she had started Chirp, that she was about to change the shape of the system in a way that could not be undone by another `CREATE INDEX`. She could feel it as a small pressure behind the sternum.
+
+"Where do the timelines live."
+
+Priya had, Maya suspected, been waiting all afternoon to be asked. "Redis. Sorted sets. One key per user. `timeline:12345`. Score is the post timestamp. Capped at five hundred entries, because nobody is going to scroll past five hundred, and if they are, they can hit Postgres directly."
+
+```
+timeline:{user_id} = ZSET of (post_id, timestamp), capped at 500 entries
+```
+
+"Postgres remains the source of truth for post *bodies*. Only the timeline *ordering* moves to Redis. If Redis loses a key — a restart, a fail-over — we rebuild it from Postgres by replaying the user's follow set. Lossy but not catastrophic. The cap keeps the rebuild cheap."
+
+"Write path."
+
+"When someone posts: `INSERT` into Postgres as usual. Then, if the author has fewer than ten thousand followers, enqueue a fan-out job. The job reads the follower list and does a `ZADD` into each follower's timeline. Capped. Trimmed back to five hundred. If the author has more than ten thousand followers, skip the fan-out — their post lives in `celeb_posts:{author_id}` and gets pulled at read."
+
+"Read path."
+
+"`ZREVRANGE timeline:{user_id} 0 19`. One command. Three milliseconds. Then overlay the celebrity pull — union with `celeb_posts:{author_id}` for each celebrity the user follows, which is a handful of small sorted-set unions, cached for a few seconds. Sort, return."
+
+Maya was quiet. She looked at the notebook. She looked at Priya.
+
+"How long does this take to build."
+
+"Two weeks for the write path. Another week for the migration — we need to backfill existing timelines from Postgres before we start pushing new posts to them. Four days of soak. Three weeks total. And we should do it now. Not in two months. Now, while twelve thousand is twelve thousand. If we wait until you have fifty thousand daily actives, the migration gets scary."
+
+**Three weeks later, Thursday afternoon.** The feature flag flipped. Maya's timeline, which she had been loading twenty times a day for two months as a sanity check, now came back in under thirty milliseconds, regardless of what she followed. She tested with the account that followed a thousand people. Still thirty. She tested with the account that followed only herself. Still thirty.
+
+Priya, over Slack, flat: *write amp is up ~40x. redis is at 12% cpu. we have headroom.*
+
+Maya walked over to the whiteboard and drew a new box. `Redis — timeline ZSETs`. She drew a dashed line from the post endpoint to it, labeled *fan-out job (async)*. She drew a solid line from the timeline endpoint to it, labeled *ZREVRANGE*.
+
+She stood back.
+
+The architecture, which had been five boxes after HN and six boxes after the power-user index fix, was now eight. Each box was a thing that could break. Each box was a thing Priya could operate better than she could. This no longer kept her up at night, which was itself a new feeling.
+
+**One week later.** A mid-size musician, three hundred thousand followers, posted on Chirp for the first time. The post was a selfie backstage at a venue in Nashville. Within four minutes, the hashtag she'd used — something obscure and rhyming — had been reposted by ninety thousand accounts. Redis, specifically one key, started warming up.
+
+Priya pinged Maya in Slack: *one key is getting hammered. not a crisis. but.*
+
+Maya stared at the Slack window. She thought about the architecture on the whiteboard. She thought about the word *bounded*.
+
+She wrote back: *one key?*
+
+Priya: *yeah. hot.*
+
+## The topic that fixed this
+
+- **[Fan-out on write vs read](/topic/fan-out-write-vs-read)** — the canonical social-app tradeoff, with the threshold math.
+
+**What broke next**: one viral hashtag hit the same Redis key from a million clients simultaneously.

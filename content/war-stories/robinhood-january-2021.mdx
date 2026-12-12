@@ -1,0 +1,52 @@
+---
+slug: robinhood-january-2021
+title: Robinhood — the GameStop trading halt
+date: 2021-01-28
+company: Robinhood
+impact: Trading in GME, AMC, BB, and other meme stocks restricted mid-crisis. $3B emergency capital raise within 24 hours. Regulatory investigations, class-action lawsuits, Congressional hearings. Major reputational damage during their peak user-growth moment.
+summary: Clearing-house margin requirements spiked overnight from ~$124M to ~$3B. Robinhood could not post the collateral. They restricted buying in the affected securities to comply, then faced the consequences of restricting trading during a once-in-a-decade retail rally.
+preventedBy:
+  - circuit-breaker
+  - feature-flags
+tags: [finance, capital, risk-management, regulatory]
+---
+
+## What happened
+
+In late January 2021, retail investors on r/wallstreetbets coordinated a short squeeze on GameStop (GME). The stock went from $17 at the start of the month to $347 at peak on January 27. Robinhood, the dominant broker for retail traders, saw volumes 10-20× normal.
+
+The issue wasn't throughput. Robinhood's systems mostly kept up. The issue was *collateral*.
+
+The DTCC (Depository Trust & Clearing Corporation) requires brokers to post collateral against trades in progress — the trade settles T+2, but the clearing house holds collateral in case the broker fails before settlement. The collateral amount depends on volatility: more volatile = more collateral required.
+
+On the morning of January 28, DTCC's collateral requirement for Robinhood jumped from ~$124M to ~$3 billion overnight — driven by the volatility and position concentration in meme stocks.
+
+Robinhood had hours to post billions of dollars of collateral, or stop accepting new positions in those stocks. They did not have $3B on hand. To bring the collateral requirement down, they restricted new buy orders in GME, AMC, and others. Sells were still allowed.
+
+The restriction lasted a few days. Users accused Robinhood of market manipulation to benefit hedge funds. Executives testified before Congress. The company raised $3.4B in emergency funding over 48 hours to shore up collateral for future volatility spikes.
+
+## Why it broke
+
+1. **Capital and risk management were not scaled for extreme-tail scenarios.** Robinhood's growth model assumed normal market behavior. A coordinated retail squeeze on concentrated positions was off-model.
+2. **No automated collateral-exposure monitoring with headroom.** Collateral requirements changed overnight; Robinhood learned about the spike when DTCC communicated it. By then, market open was hours away.
+3. **No circuit breaker on their own exposure.** A system that monitors "how much collateral would we owe if volatility doubled tomorrow?" would have flagged weeks before January 28 that Robinhood's exposure was unsustainable.
+4. **Product constraints were communicated badly.** Users saw "you cannot buy GME" without context. Robinhood's communication that this was a liquidity/collateral issue (not favoritism toward hedge funds) came late and sounded defensive.
+
+## What would have prevented it
+
+- **Pre-trade capital checks.** For every incoming order, estimate the collateral it will add to the broker's exposure. If it pushes the exposure above a configured threshold, reject or queue. This is [circuit breaker](/topic/circuit-breaker) applied to financial exposure.
+- **Position-concentration limits.** No more than X% of the firm's collateral exposure in any single security. Beyond that threshold, require margin from the client or block new buys.
+- **Scenario-based stress testing.** Daily: "if the top 20 most-held stocks moved 50% in either direction and volatility doubled, what's our collateral requirement?" If the answer exceeds capital on hand, raise capital or reduce exposure.
+- **Progressive restrictions, not binary cutoffs.** Instead of a hard "no buys" at the point of regulatory pressure, raise margin requirements per security progressively — user feedback is immediate and the mechanism is self-regulating.
+- **Pre-committed credit lines.** $3B of standby credit from banks, drawable on 24 hours' notice. Costs annual fees; saves the firm in moments like this.
+
+## The interview lesson
+
+In any system where you're a counterparty (financial, inventory, commitment-based):
+
+1. **Your exposure can change faster than your capital.** Volatility, demand, counter-party behavior — these move in hours. Your capital stack moves in weeks.
+2. **Monitor your exposure continuously, not daily.** Real-time exposure dashboards were a lesson learned from the 2008 crisis; Robinhood 2021 showed the lesson hadn't fully propagated to newer firms.
+3. **Build the "pull the emergency brake" mechanism before you need it.** Restricting trading mid-crisis without a procedure is how you end up in Congressional hearings. Have the policy, the UI, and the communication prewritten.
+4. **User trust is built in good times and spent in bad ones.** Robinhood's product was brilliant in a bull market and fell apart under stress — the incident is etched in retail-investor memory three years later.
+
+For system design: when you're a broker, exchange, or marketplace, your technical system interfaces with a financial-exposure system. The two are not independent. Changes in one affect the other, and both must be designed together.

@@ -1,0 +1,96 @@
+---
+slug: design-whatsapp
+title: Design WhatsApp
+prompt: Design a global messaging app. 2B users, median 100 messages/user/day, group chats up to 1024 members, end-to-end encrypted, sub-second delivery worldwide. Must work offline and sync on reconnect.
+summary: Billions of users, persistent connections, group fan-out, delivery guarantees, encryption. The archetypal 'chat system' interview, done at WhatsApp scale.
+references:
+  - fan-out-write-vs-read
+  - sharding-strategies
+  - idempotent-consumer
+  - sync-vs-async-communication
+rubric:
+  - Sized connections and QPS before designing anything.
+  - Chose a persistent-connection pattern (WebSocket / XMPP / MQTT) with a reason.
+  - Named the message store, the partition key, and expected row counts per shard.
+  - Handled group fan-out with a bound, not raw N-write amplification.
+  - Discussed offline queue + resync semantics (device-side cursor + server-side mailbox).
+  - Mentioned E2E encryption constraints (server can't read content; server must still route).
+---
+
+## Numbers first
+
+- 2B users × 100 msgs/day = **200B messages/day** ≈ 2.3M msgs/sec average. Peak ~10M/sec.
+- Active connections — assume ~1B concurrent peak. At 10 KB RAM per connection, **10 TB RAM across the fleet** just for connections.
+- Storage: messages are small (median ~100 bytes after headers). 200B × 100 bytes = **20 TB/day**. One year = 7 PB.
+- Groups: average chat has 5 members, median group is 10, 1% of messages go to groups of 100+. Fan-out multiplier modest in aggregate.
+
+## Connection layer
+
+Not stateless HTTP. Need a persistent bidi channel.
+
+- **WebSocket** over TLS — well-supported, firewall-tolerant.
+- **MQTT** over TCP — WhatsApp historically used this for low-bandwidth mobile; smaller frames, better for 2G/3G.
+- Fallback long-poll for networks that block WebSockets.
+
+Connection servers are stateless — they hold the socket but offload state to a routing layer. Sharded by `user_id`. A user connects → they land on a connection server by consistent hash → the routing table records `user_id → connection_server`.
+
+## Message write path
+
+```
+Alice's phone → nearest edge → connection server (Alice's shard)
+                                        │
+                         WAL append to Alice's outbox
+                                        │
+                                   publish to router
+                                        │
+                     ┌──────────────────┴─────────────────┐
+                     ▼                                    ▼
+             Bob (1:1 target)                     Group members (N targets)
+             → Bob's connection server            → each member's connection server
+```
+
+- The server never sees plaintext (E2E encrypted). It sees: `from=alice, to=bob, ciphertext=…, msg_id=…`.
+- `msg_id` is client-generated — supports [idempotent consumer](/topic/idempotent-consumer). Dedup on server for retries.
+- Delivery receipt flows back the same way on acks.
+
+## Group chat fan-out
+
+For a group of 1024, one send = 1024 routing events. At 10M msgs/sec with group messages being ~10% of volume and groups averaging 50 members: `1M group msgs/sec × 50 = 50M fan-out events/sec`. Per-connection-server throughput becomes the ceiling.
+
+Mitigations:
+- **Server-side fan-out, client-side dedup.** The sender sends one copy; the server multiplies.
+- **Shard by group id for group routing.** All members of group G are handled by a known set of fan-out workers.
+- **Cap group size** operationally (WhatsApp historically capped at 256, now 1024).
+
+## Message store
+
+- **Per-recipient mailbox** sharded by `user_id`. Stores unread + recent history. Backed by Cassandra or similar wide-column.
+- **Per-chat log** optional for history sync across devices. Harder because of encryption — the server can't re-encrypt per device, so each device fetches raw ciphertext and decrypts locally.
+- **TTL and compaction.** WhatsApp deletes messages from the server once delivered to all devices; history lives on devices only. Reduces storage by orders of magnitude at the cost of no server-side search.
+
+## Offline / resync
+
+Each client keeps a `last_received_msg_id`. On reconnect:
+1. Client says "last I saw was X".
+2. Server replays from X+1 forward from the mailbox.
+3. Server batches if a lot accumulated; client applies in order.
+4. Once ack'd by all devices of a user, server may delete from mailbox.
+
+## Presence and typing indicators
+
+- **Presence** (online/offline/last-seen) is a separate service. High write rate, tolerates loss. Store in Redis with short TTLs; aggregate across devices.
+- **Typing** is ephemeral, best-effort — fire-and-forget to the recipient's connection server, no storage.
+
+## What I'd flag as risks
+
+- **Thundering herd on reconnect.** A regional outage causing millions to reconnect simultaneously. Jitter reconnect backoff client-side; cap new-connection rate per node.
+- **Hot groups.** A news channel with 1M members (treated as a broadcast). Handle separately — pull model, not push.
+- **Key rotation and multi-device.** E2E adds a second-layer problem: new device = new key = need to re-establish sessions with every contact. Signal protocol's pre-key bundles solve this.
+- **Lawful intercept and metadata.** The server sees metadata (who, when, how often) even if not content. That's its own compliance and privacy design.
+
+## Interview pitfalls
+
+- Treating messaging as stateless HTTP. Persistent connections are the whole point.
+- Ignoring group fan-out math. Interviewer wants the group-size × group-send-rate calculation.
+- Storing all history forever on the server. Scale-wise, phones should be the source of truth for history.
+- Forgetting offline. The design must survive a 2-hour disconnect without losing messages.

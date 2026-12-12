@@ -1,0 +1,145 @@
+---
+slug: byzantine-fault-tolerance
+title: Byzantine Fault Tolerance
+level: SD
+difficulty: Expert
+tags: [consensus, distributed, security]
+prerequisites: [raft-consensus]
+summary: Consensus when nodes can lie, send contradictory messages, or collude. Expensive, essential for blockchains, overkill for everything else. Raft tolerates crashes; BFT tolerates adversaries.
+nextLevel:
+  - raft-consensus
+  - quorum-math
+---
+
+## The fault model
+
+- **Crash fault**: a node stops. It doesn't send messages. It doesn't actively deceive.
+- **Omission fault**: a node sometimes fails to send. Honest when it does send.
+- **Byzantine fault**: a node can do *anything*. Send wrong data. Send different data to different peers. Lie about its state. Collude with other Byzantine nodes.
+
+Raft, Paxos, ZooKeeper all handle crashes. They assume honest participants. Under Byzantine faults they produce wrong answers silently.
+
+Byzantine fault tolerance (BFT) is the family of protocols that work correctly even when some nodes are adversarial.
+
+## The arithmetic
+
+Classical crash-fault tolerance: `N = 2f + 1` nodes tolerate `f` crashes. Majority vote wins.
+
+Byzantine: `N = 3f + 1` nodes tolerate `f` Byzantine nodes. You need enough honest nodes to outnumber lies *and* overcome the risk that honest votes are split.
+
+For 1 Byzantine fault: 4 nodes minimum.
+For 10 Byzantine faults: 31 nodes minimum.
+
+Compare to Raft: 10 crash faults → 21 nodes. BFT is 50% more infrastructure *and* ~10× the message complexity per operation.
+
+## The classical Byzantine Generals
+
+Lamport's 1982 paper: N generals coordinate an attack on a city. Some generals are traitors who send inconsistent messages ("attack!" to one, "retreat!" to another). All loyal generals must reach the same decision despite the traitors.
+
+The result: no deterministic protocol works for N ≤ 3f. You need `N ≥ 3f + 1`.
+
+This is mathematics, not engineering. You cannot code around the bound.
+
+## PBFT — Practical Byzantine Fault Tolerance
+
+Castro & Liskov, 1999. The first BFT algorithm fast enough for real systems.
+
+```
+Client ──request──► Primary
+                      │
+                      ▼ pre-prepare (primary broadcasts)
+            ┌─────────┼─────────┐
+            ▼         ▼         ▼
+         Replica1  Replica2  Replica3
+            │         │         │
+            ▼ prepare (each replica broadcasts to all)
+            ├─────────┼─────────┤
+            │         │         │
+            ▼ commit (each replica broadcasts to all)
+            ├─────────┼─────────┤
+            │         │         │
+            ▼ reply (each replica responds to client)
+            └────►Client collects f+1 matching replies
+```
+
+Three rounds of all-to-all messaging per operation. Message complexity: O(N²).
+
+For 100 nodes, each op = 30,000+ messages. Doesn't scale beyond ~50 nodes practically.
+
+PBFT works. It just doesn't scale.
+
+## Blockchain-era BFT
+
+The 2010s renaissance: Bitcoin introduced Nakamoto consensus (proof-of-work), bypassing the N ≥ 3f + 1 bound by making lying economically expensive. This opened new research:
+
+- **Proof of Work**: Byzantine-tolerant via energy cost of attack. Bitcoin, Ethereum (pre-merge).
+- **Proof of Stake**: Byzantine-tolerant via financial stake at risk. Ethereum (post-merge), Solana, Cosmos.
+- **Tendermint / BFT-SMaRt**: modernized PBFT with better engineering. Powers Cosmos, Binance chain.
+- **HotStuff** (used by Facebook's Libra / Diem): linear message complexity O(N) instead of O(N²). Big efficiency win. Influenced Solana.
+- **Avalanche**: probabilistic BFT via repeated random sampling. Different mathematical foundation.
+
+Each family has tradeoffs: finality speed, message complexity, resistance to specific attacks (long-range, nothing-at-stake, selfish mining).
+
+## When you actually need BFT
+
+- **Permissionless blockchains**. Anyone can run a node including attackers. BFT is required.
+- **Multi-organization consortiums**. Banks running a shared ledger where no bank trusts the others. Hyperledger Fabric, Corda.
+- **Hardware fault tolerance** in aerospace / medical. Voting among redundant computers where one may malfunction arbitrarily. NASA's SIFT, airbus fly-by-wire.
+- **Critical infrastructure** where insider threat is the model (nuclear command, high-value financial settlement).
+
+When you don't:
+- Internal services at a company. All nodes are "yours." Crash-fault tolerance (Raft) is correct and cheaper.
+- Databases with authenticated clients. Attack surface is the client/API layer, not internal node communication.
+- 99% of microservice architectures. Nodes don't lie to each other; TLS covers the network.
+
+Reaching for BFT when crash tolerance suffices is massive over-engineering. The constant factor is 3-10× in infrastructure and message cost.
+
+## Trusting the environment
+
+BFT assumes:
+- A bounded fraction of nodes are Byzantine (`f < N/3`).
+- Cryptographic primitives work (signatures unforgeable).
+- The network isn't fully adversarial (messages eventually delivered — "partial synchrony").
+
+A fully synchronous network with no partition can tolerate up to N/2 Byzantine faults (deterministic). A fully async network can tolerate 0 (FLP + Byzantine → impossible). Real systems assume partial synchrony: `f < N/3`.
+
+## The FLP intersection
+
+[FLP impossibility](/topic/flp-impossibility) says deterministic consensus is impossible under asynchrony with even one crash fault. BFT inherits this: under full asynchrony, Byzantine consensus is also impossible. Every BFT protocol assumes some synchrony (timeouts, bounded network delay) or uses randomization.
+
+Bitcoin's Nakamoto consensus is probabilistic, not deterministic finality — a block "is finalized" with increasing confidence as more blocks build on it. Six confirmations ≠ guaranteed; just "very likely."
+
+PBFT and HotStuff give deterministic finality but require a leader and partial synchrony.
+
+## What goes wrong at the edges
+
+- **Timing attacks**: an attacker delays messages selectively to make timeouts fire wrong.
+- **Eclipse attacks**: an attacker isolates an honest node from the rest of the network (feeds it only attacker-controlled "peers").
+- **Long-range attacks** (PoS): an attacker buys historical validator keys and rewrites old history. Checkpoints + weak subjectivity needed.
+- **Nothing-at-stake** (PoS): validators vote on every fork; no cost to double-sign. Slashing conditions needed.
+- **Selfish mining** (PoW): miner withholds blocks to mine ahead. Known inefficiency, not a correctness break.
+
+Each attack is a research paper. Building secure BFT is a multi-year undertaking.
+
+<ProsCons
+  pros={[
+    "Only known way to achieve consensus among untrusted parties.",
+    "Essential for public blockchains and cross-organization ledgers.",
+    "HotStuff and modern variants reduced message complexity from O(N²) to O(N).",
+    "Rich research field — many protocols with specific tradeoffs.",
+  ]}
+  cons={[
+    "3-10× infrastructure cost vs Raft for the same fault tolerance.",
+    "Doesn't scale beyond ~100 nodes in classical BFT (even HotStuff is limited).",
+    "Easy to misuse — most 'we need BFT' claims should be 'we need Raft + better auth.'",
+    "Security assumes cryptographic primitives + bounded adversarial fraction; each assumption is a potential attack vector.",
+  ]}
+  realWorld="Bitcoin's Nakamoto consensus is BFT via economics — the 2008 whitepaper redefined the field. Ethereum's 'merge' (2022) switched from PoW to PoS (Gasper algorithm, BFT-flavored). Tendermint powers Cosmos, Binance Smart Chain, and dozens of enterprise blockchains. Diem/Libra's HotStuff advanced practical BFT before the project was cancelled. For permissioned enterprise ledgers, Hyperledger Fabric uses pluggable consensus — most deployments use Raft (not BFT), confirming that most 'blockchain' deployments don't actually need Byzantine tolerance."
+/>
+
+## Interview pitfalls
+
+- Reaching for BFT when the question is a standard distributed-system problem. 'We need Byzantine tolerance' is a red flag at L5/L6 unless the question is about public blockchains or multi-organization trust.
+- Confusing BFT with 'robust consensus.' Raft is robust; it just assumes honest nodes.
+- Not knowing the 3f+1 bound. Fundamental math.
+- Treating Bitcoin as 'just a BFT algorithm.' Nakamoto consensus changed the model via economic incentives.

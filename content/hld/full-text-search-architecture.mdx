@@ -1,0 +1,152 @@
+---
+slug: full-text-search-architecture
+title: Full-Text Search Architecture
+level: HLD
+difficulty: Intermediate
+tags: [search, indexing, ranking]
+prerequisites: [database-choice-sql-vs-nosql]
+summary: Inverted index, tokenization, ranking, and the relevance-tuning dial that eats product-manager months. The subsystem every content app eventually bolts on.
+nextLevel:
+  - sharding-strategies
+  - caching-strategies
+---
+
+## Why not just use the DB
+
+`SELECT * WHERE title LIKE '%search term%'` is a full-table scan. Doesn't scale past ~100k rows. Doesn't handle typos, stemming, synonyms, or relevance ranking. Doesn't tokenize correctly for languages with no spaces (Chinese, Thai).
+
+Search needs its own system: an **inverted index**, a **ranker**, and a **query planner**.
+
+## The inverted index
+
+For each term in the corpus, store the list of documents containing it:
+
+```
+"redis" → [doc_7, doc_42, doc_108, ...]
+"cache" → [doc_7, doc_19, doc_42, doc_201, ...]
+```
+
+Query `"redis cache"` = intersect the two lists = `[doc_7, doc_42, ...]`. Each document in the result mentions both terms. The intersection is efficient with sorted postings (merge-join).
+
+What each posting stores:
+- **Document ID**.
+- **Term frequency** in that doc (for TF-IDF scoring).
+- **Positions** (for phrase queries: "exactly these words in order").
+- **Field** (title vs body — titles weight higher).
+
+## Tokenization — the step that eats research time
+
+Turn raw text into searchable terms.
+
+- **Lowercasing**: `Redis` → `redis`. Simple but wrong for case-sensitive domains (programming languages).
+- **Stopword removal**: `the`, `is`, `and` — low semantic value, huge posting lists. Remove unless you need phrase search.
+- **Stemming**: `running`, `runs`, `ran` → `run`. Language-specific; Porter stemmer for English.
+- **Lemmatization**: like stemming but linguistically correct (`better` → `good`). Expensive.
+- **N-grams**: index all substrings. Supports typos and partial matches at enormous index cost.
+- **Language detection**: tokenize differently per language. Thai has no spaces. Chinese needs word segmentation.
+- **Synonym expansion**: `car ⇄ automobile`. Query time or index time — each has tradeoffs.
+
+Elasticsearch calls these "analyzers." Every search team has customized their analyzers.
+
+## Ranking — the product problem
+
+Returning *matching* docs is a solved problem. Returning the *right* docs is where products win or lose.
+
+- **TF-IDF**: higher score for rare terms matching rare terms. Baseline.
+- **BM25**: TF-IDF with better normalization for document length. The 1994 industry default.
+- **Learning-to-rank (LTR)**: ML model scores docs on dozens of features (CTR history, recency, author authority, personalization). Modern search = retrieval (BM25) + re-rank (ML).
+- **Vector search**: embeddings-based. Documents and queries are vectors; nearest-neighbor returns semantically similar results. Replaces or augments lexical search.
+
+## Architecture
+
+```
+          Ingest                               Query
+┌──────────────────────┐          ┌──────────────────────┐
+│ Document source      │          │ Query API            │
+│ (DB, Kafka, CDC)     │          │                      │
+└──────┬───────────────┘          └──────┬───────────────┘
+       │                                 │
+       ▼                                 ▼
+┌──────────────────────┐          ┌──────────────────────┐
+│ Indexer              │          │ Query coordinator    │
+│ (tokenize + write)   │          │ (fan-out, merge)     │
+└──────┬───────────────┘          └──────┬───────────────┘
+       │                                 │
+       ▼                                 │
+┌──────────────────────────────────────────┐
+│ Index shards (inverted index segments)   │
+│                                          │
+│   Shard 1    Shard 2    ...    Shard N   │
+└──────────────────────────────────────────┘
+```
+
+- **Indexer** reads source, tokenizes, writes to the shard the doc belongs to.
+- **Query coordinator** fans out the query to all shards (or a subset if shard-aware), merges results.
+- **Shards** each hold a slice of the corpus. Sharding by random hash gives even distribution; by category or user lets you scope queries.
+
+## Index updates — the latency floor
+
+Lucene-based engines (Elasticsearch, OpenSearch, Solr) use **segment-based immutable indexes**:
+
+- New docs go to a new segment (small, in memory).
+- Old segments are read-only; merged in the background.
+- Deletes are marked, not removed until next merge.
+
+Search freshness depends on how often segments are flushed + visible. Elasticsearch default: refresh every 1s. Faster = more I/O, less throughput. Slower = stale results.
+
+Real-time search (sub-second from write to visible in query) is possible but costs ingest throughput.
+
+## Sharding
+
+- **By hash of doc_id**: uniform distribution, random fan-out on every query.
+- **By category** (sports, news, tech): queries scoped to a category hit one shard.
+- **By user or tenant**: multi-tenant search; naturally scoped.
+- **By time**: hot shards (today) get most writes; old shards (last year) rarely queried. Pair with tiered storage.
+
+Replica shards for read scaling and failover. See [sharding strategies](/topic/sharding-strategies).
+
+## Features real search needs
+
+- **Autocomplete**: trie-based or FST (finite-state transducer). Sub-10ms response.
+- **"Did you mean?"**: edit-distance match against vocabulary.
+- **Faceted search**: counts per category alongside results. "shirts 142, pants 87" — requires aggregations.
+- **Highlighting**: show the matched snippet with term highlighted.
+- **Personalization**: re-rank based on user history.
+- **Boosting**: `title^3 body^1` — title matches count 3× more.
+
+Each one is implementable but adds complexity. Scope relentlessly.
+
+## Build vs buy
+
+| | Build | Buy |
+|---|---|---|
+| **Elasticsearch / OpenSearch** | Open source, run it yourself | Managed: Elastic Cloud, AWS OpenSearch Service |
+| **Meilisearch** | Open source, Rust, simpler than ES | Meilisearch Cloud |
+| **Typesense** | Open source, C++, developer-friendly | Typesense Cloud |
+| **Algolia** | — | SaaS, best-in-class autocomplete UX |
+| **Vector search** | Weaviate, Qdrant, Milvus | Pinecone, Vespa |
+
+For most teams, start with managed search (Algolia or Elastic Cloud) until the cost justifies self-hosted.
+
+<ProsCons
+  pros={[
+    "Inverted index + BM25 scales to billions of docs on commodity hardware.",
+    "Lucene ecosystem (ES, OpenSearch, Solr) is mature and battle-tested.",
+    "Rich query DSL supports phrase, fuzzy, boost, nested queries without writing custom code.",
+    "Shards + replicas give horizontal scale with standard sharding patterns.",
+  ]}
+  cons={[
+    "Tokenization is language- and domain-specific; there is no universal setup.",
+    "Freshness vs throughput is a real tradeoff; sub-second indexing is expensive.",
+    "Elasticsearch's resource appetite is legendary — multi-GB heaps, specialized tuning.",
+    "Relevance tuning is never done; it's a continuous PM + eng effort.",
+  ]}
+  realWorld="Wikipedia and Github both run Elasticsearch at massive scale. Yelp's search ranks ~200M businesses with learning-to-rank models on top of Lucene. Algolia built a $2B business on 'we handle the hard parts of search so your team doesn't have to.' Amazon's product search is a custom engine — too specialized for off-the-shelf tools. Pinecone, Weaviate, and other vector DBs are now integrated alongside traditional search for hybrid lexical + semantic retrieval."
+/>
+
+## Interview pitfalls
+
+- Suggesting `LIKE '%query%'` in the primary DB. Full-text search is a separate system for good reasons.
+- Ignoring tokenization. 'Index the text' is vague; the analyzer chain matters.
+- No sharding story. One-node ES is fine for prototypes; prod needs sharded + replicated.
+- No ranking story. 'Return matching docs' is the easy part; ranking is the product.

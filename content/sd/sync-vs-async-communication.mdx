@@ -1,0 +1,54 @@
+---
+slug: sync-vs-async-communication
+title: Synchronous vs Asynchronous Communication
+level: SD
+difficulty: Beginner
+tags: [coupling, latency, resilience]
+summary: Sync couples availability. Async couples semantics. Pick based on what you can tolerate.
+nextLevel:
+  - event-driven-architecture
+  - idempotent-consumer
+---
+
+## The core distinction
+
+- **Synchronous:** caller waits for a response. The two services share an availability budget — if the callee is down, the caller is effectively down too.
+- **Asynchronous:** caller fires a message and moves on. The two services share a *semantic* contract — the message, its ordering guarantees, and its delivery guarantees.
+
+Neither is universally better. They trade different problems.
+
+## When to pick sync
+
+- You need the result before you can tell the user something true (login, payment authorization, inventory hold).
+- The downstream call is fast (p99 under ~200ms) and highly available.
+- Complexity of running a broker outweighs the benefit of decoupling.
+
+## When to pick async
+
+- The work can be deferred without the user noticing (sending email, generating thumbnails, fanning out notifications).
+- You need to absorb bursts — a queue is the simplest form of backpressure.
+- You want independent deploy/scale paths for producer and consumer.
+
+<ProsCons
+  pros={[
+    "Sync: simple to reason about — one request, one response, one failure mode.",
+    "Sync: low latency when everything is healthy.",
+    "Async: isolates failure between services.",
+    "Async: natural buffering absorbs traffic spikes.",
+  ]}
+  cons={[
+    "Sync: cascading failures — one slow service drags the whole chain.",
+    "Sync: tight availability coupling.",
+    "Async: debugging crosses process + time boundaries.",
+    "Async: duplicate and out-of-order delivery become your problem, not the broker's.",
+  ]}
+  realWorld="Stripe's charge API is sync — you want to tell the user yes or no now. Stripe's webhook delivery to merchants is async — they retry for days because merchant endpoints are flaky."
+/>
+
+## The hybrid pattern
+
+Most mature systems run both:
+1. **Sync for the write path** that affects the user's immediate state.
+2. **Async fan-out** for everything else (search indexing, analytics, downstream caches).
+
+The glue between them is the [outbox pattern](/topic/outbox-pattern): commit the primary write and an event in one transaction, then publish the event asynchronously.

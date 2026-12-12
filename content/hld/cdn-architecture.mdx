@@ -1,0 +1,96 @@
+---
+slug: cdn-architecture
+title: CDN Architecture
+level: HLD
+difficulty: Beginner
+tags: [edge, caching, latency]
+prerequisites: [caching-strategies]
+summary: Push your content to 300+ edge PoPs so the user's request never crosses an ocean. The oldest high-leverage optimization in web infra — and increasingly, a compute platform.
+nextLevel:
+  - cache-stampede
+  - geospatial-indexing
+---
+
+## The layered model
+
+```
+User → DNS/Anycast → Edge PoP (300+ cities) → Regional Shield → Origin
+   ~5ms           cache hit here        hit here, miss ↓     your servers
+```
+
+- **Edge PoP.** Points of presence close to users. Serves cache hits (~95% of traffic for static assets). Terminates TLS.
+- **Regional shield** (or mid-tier). A smaller number of larger caches. Absorbs misses from many edges so the origin sees ~1 request per unique object, not 1000.
+- **Origin.** Your servers. Should look mostly idle.
+
+Anycast + DNS routes each user to the nearest PoP. BGP makes it so — one IP, announced from many places.
+
+## What gets cached
+
+| Content | TTL typical | Why |
+|---|---|---|
+| CSS/JS/images with hashed filenames | 1 year | Content-addressed; immutable |
+| HTML (homepage, product pages) | 1–60 min | Changes often, cache still wins |
+| API responses (lists, profiles) | 10s–5 min | Needs careful invalidation |
+| User-personalized HTML | 0 (origin only) or ESI | Can't cache the whole page |
+| Video segments (HLS/DASH) | 1 min–1 day | Chunked, individually cacheable |
+
+The modern move is **cache at origin, serve from edge, invalidate by tag**.
+
+## Cache key design
+
+Default cache key = URL. That's too coarse: `/products/42` for a logged-in user looks the same as for a bot. You split by:
+
+- Query string (the ones that matter — strip tracking params).
+- `Accept-Language`, `Accept-Encoding`.
+- Cookie subset (session class, A/B bucket).
+- Device class (mobile vs desktop).
+- Country (for geo-restricted content).
+
+Each dimension multiplies the cache key space. Too many → low hit rate. Too few → serve wrong content to someone. Tuning this is 80% of CDN engineering.
+
+## Invalidation
+
+Hard problem. Options:
+
+- **TTL expiry.** Simplest. Content is stale for up to TTL.
+- **Purge by URL.** On write, call the CDN API to purge specific URLs. Reliable for ~hundreds per day, not millions.
+- **Purge by tag.** Attach tags to responses (`Cache-Tag: product-42, category-shoes`); purge all responses with a tag in one call. Fastly's signature feature; Cloudflare offers it on Enterprise.
+- **Versioned URLs.** The nuclear option — change the URL. `/product/42?v=20261208`. New URL, instant "invalidation." Works great for assets, not for canonical pages (SEO, bookmarks).
+
+## Compute at the edge
+
+The last 5 years turned CDNs into runtimes:
+- **Cloudflare Workers.** V8 isolates, ~50ms cold start, JS/Rust/Python.
+- **Fastly Compute@Edge.** WebAssembly, faster cold starts.
+- **Lambda@Edge / CloudFront Functions.** AWS-flavored.
+
+Use cases: A/B test routing, auth token validation, request normalization, geo-based redirects, on-the-fly image resizing. The compute is close to users, so it doesn't add latency; and the origin stays idle for a wider set of traffic.
+
+## When CDN doesn't help
+
+- **Highly personalized pages** with no cacheable fragments. The CDN is a pass-through. Still useful for TLS termination + origin pooling, but the dollar value is lower.
+- **Write-heavy APIs.** POSTs don't cache. The CDN is a proxy — it won't speed up your checkout POST, though it can handle WAF, rate-limit-at-edge, and bot management.
+- **Hyper-local real-time.** Chat, stock tick, trading. The CDN's cache is useless; use WebSocket termination at the edge if available.
+
+<ProsCons
+  pros={[
+    "Massive latency wins — most static assets served from <30ms away.",
+    "Absorbs traffic spikes without scaling origin — a viral product launch hits the edge, not your servers.",
+    "DDoS protection — edges absorb the flood before it reaches origin.",
+    "Edge compute lets you push logic out without building a global compute fabric yourself.",
+  ]}
+  cons={[
+    "Invalidation at scale is operationally gnarly — tags help, but miss-storms on purge are real.",
+    "Cache key design is subtle; one bad dimension serves wrong content to someone.",
+    "Cost grows with egress — bandwidth bills can rival compute.",
+    "Debugging cache misses across 300 PoPs is its own skill; you need cache-status headers everywhere.",
+  ]}
+  realWorld="Cloudflare serves ~20% of all HTTP requests on the public internet. Fastly, the smaller but technically deep competitor, built Compute@Edge in WebAssembly and shipped it to production in 2020. Netflix runs its own CDN (Open Connect) with servers placed inside ISP networks — a video segment never traverses the backbone. The 2021 Fastly outage took down half the internet for 49 minutes because one Fastly config change broke all their PoPs — a reminder that CDNs are new failure domains, not pure speedups."
+/>
+
+## Interview pitfalls
+
+- Treating CDN as 'cache for images.' Modern CDN is also a compute layer, WAF, DDoS shield, and TLS terminator.
+- Forgetting to design the invalidation story. 'We set long TTLs' is not a plan.
+- Not acknowledging the regional shield. Without it, every edge miss is an origin hit — origin dies on cache cold starts.
+- Treating a CDN as free latency. It is not free: cache key design, purge strategy, and cost management are real operational work.

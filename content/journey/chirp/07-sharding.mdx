@@ -1,0 +1,95 @@
+---
+slug: sharding
+journey: chirp
+part: 7
+title: How sharding let Chirp outgrow one Postgres
+chirpMoment: Year 1.5. The posts table is 300GB. Vacuum takes 6 hours. Replication lag during peak hits 30 seconds. "Bigger instance" is no longer a satisfying answer.
+topic: sharding-strategies
+topics: [sharding-strategies, zero-downtime-migrations]
+checkQuestion: If you could pick only one shard key for a social app's posts table — user id, post id, or timestamp — which would you choose, and what breaks with the other two?
+---
+
+Priya said the word for the first time on a Thursday afternoon in a conference room called Narwhal, which had been named by whoever had thought it was funny to name conference rooms after sea mammals.
+
+"Shard."
+
+Maya was eating a cold burrito. Darius, now four months in, was trying to pretend he hadn't just winced. The whiteboard behind Priya still had Tuesday's retention-cohort math on it in half-erased blue.
+
+"Say that again."
+
+"Shard. Sixteen Postgres instances. One shard key." Priya held up a laptop. On it was a six-hour-old alert graph. The vacuum on the posts table had started at 2 AM. It was still running. "The r6g.16xlarge is maxed. There's a 24xlarge. Then there's nothing. And the 24xlarge buys us maybe a year."
+
+"Vacuum's the worst of it?"
+
+"Vacuum, replication lag, the spam cleanup locking the table for four minutes last Saturday. Any one of these is fine. Together they're a slow-motion outage." She set the laptop down. "I didn't want to say the word until I was sure."
+
+Maya thought about her Post-it. *If this fails, what fails with it?* The honest answer, written on the Narwhal whiteboard three weeks ago, was *everything.* One Postgres. 300 gigabytes of posts. If it fell over, there was no graceful fallback. The whole product was in that box.
+
+"Alternatives?" she said. Darius pulled out his notebook.
+
+"Three." Priya had clearly done the reading. "One: scale up. One more instance class, 18 more months, then the same conversation with worse numbers. Two: rip Postgres out, go to Cassandra or Dynamo. Six months of rewrite and we don't know what we don't know yet. Three: shard Postgres. Keep the engine we understand, split the data horizontally."
+
+"Three."
+
+"Three."
+
+Darius wrote it down carefully, like he was taking dictation.
+
+## The shard key argument
+
+They spent most of Friday arguing about the shard key. Priya had wanted to shard by `post_id`. Maya, who had spent an evening in bed with the query log on her laptop, had a different idea.
+
+"Look at the reads." She pulled up the top-20 by frequency. "Eighty-three percent of reads filter by `author_id`. Timelines are *give me all posts by these 400 people.* If we shard by `post_id`, every timeline read fans out to every shard."
+
+"If we shard by `author_id`, writes still hit one box per author, and most reads are satisfied by a small number of shards."
+
+"Hashtag searches?"
+
+"Fan out anyway, or Elasticsearch. We were going to need Elasticsearch regardless."
+
+Priya was quiet for a long second.
+
+"Fine. `author_id % 16`. A stable hash in the routing layer."
+
+"Sixteen shards?"
+
+"Sixteen buys us several years. Eight was tempting but it's the same amount of migration work for less headroom."
+
+They went to lunch and then came back and spent two hours failing to design the migration before admitting that the design was the whole project.
+
+## The migration, which took three months
+
+The first time Maya saw the dual-write dashboard she thought it was broken. Rows were landing in the old Postgres and the new sharded cluster at identical rates, which was the point, but the latency histogram was so flat she assumed Grafana had cached it. It hadn't. Dual-write just worked. Both commits in the same transaction. The old and the new were now the same thing.
+
+Phase one, they called it. Two weeks. Every new post wrote to both places. Reads still came from the old.
+
+Phase two was six weeks of backfill. A worker that Darius named `historyman` read all 1.2 billion historical posts and routed each to the shard that would own its author going forward. Priya made him add a row-count verifier after every batch. The first run was off by 1,247 rows — turned out there was a cohort of posts from a 2022 promo campaign where the author had been deleted but the post hadn't, and the application assumed every post had an author. Historyman fixed that by writing to a `posts_orphan` shard which was itself, in retrospect, a small architectural confession.
+
+Phase three, Priya was insufferable about. Dual-read. The app queried both the old cluster and the new sharded one. Not for failover — for comparison. Every read's result from the two systems was diffed. Mismatches logged. Any mismatch stopped the clock on the migration until someone understood it.
+
+"We're not cutting over until the diff is zero for a week," she said in standup. Someone groaned.
+
+"We're not cutting over until the diff is zero for a week," she said again, more flatly.
+
+The diff hit zero on a Wednesday. Priya refused to cut over for another seven days. On the following Wednesday she pressed the button herself at 11 AM, on a laptop in Narwhal, with Maya and Darius watching and no fanfare. Reads went to the sharded cluster. Writes were still dual for safety, which Priya called "the seatbelt." Nobody had regretted a seatbelt.
+
+The old cluster stayed up read-only for a month, drained, and was shut down with a ceremony that consisted entirely of Priya muting its PagerDuty alerts and closing the browser tab.
+
+## What they lost, honestly
+
+"Cross-shard queries," Maya said on the retrospective call. "Can't ask Postgres for *all posts with this hashtag* anymore. Fan-out or Elasticsearch."
+
+"Foreign keys," Darius added. "We used to enforce `post.author_id REFERENCES users.id` at the DB layer. Now the application has to check. Which means it mostly doesn't."
+
+"Transactions," Priya said. "Multi-author transactions across shards don't exist. Follows and DMs both had to be reworked to be eventually consistent with a reconciliation worker. Took longer than the migration itself."
+
+Maya looked at the Post-it on her monitor. *If this fails, what fails with it?* A single shard going down now took out one-sixteenth of the users. Not everyone. A sixteenth. For the first time since Chirp had gone live, there was a world in which the primary database had a bad day and most of the product kept working. It wasn't exactly *fault-tolerant*, but it was *fault-shaped*.
+
+That night she posted a chirp herself — her first in a month, she realized — and watched it land. Shard seven. The routing layer told her so in the debug header, which she'd added for exactly this feeling.
+
+## The topics that fixed this
+
+- **[Sharding strategies](/topic/sharding-strategies)** — range, hash, and directory partitioning, and how to argue about the shard key before you cut over.
+- **[Zero-downtime migrations](/topic/zero-downtime-migrations)** — the expand/contract protocol Priya refused to rush.
+
+**What broke next**: the product team came back from an offsite with an idea. *Live.* No refresh. Posts should just appear.

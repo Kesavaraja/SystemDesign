@@ -1,0 +1,28 @@
+---
+slug: dau-to-cores
+title: DAU to CPU cores — translating scale to hardware
+prompt: Your service has 50M DAU. Each user hits your API ~30 times per day. Average request takes 20ms of CPU time at the service layer. Estimate (a) average QPS, (b) peak QPS at 4× average, (c) number of CPU cores required at peak assuming 70% target utilization.
+expectedRange: 500-700 cores
+category: capacity
+hints:
+  - QPS = DAU × requests/day / 86400.
+  - Cores = QPS × CPU-sec/req / utilization.
+---
+
+## Reference working
+
+- Daily requests: 50M × 30 = **1.5B requests/day**
+- Average QPS: 1.5B / 86,400 ≈ **17k QPS**
+- Peak QPS at 4×: **~70k QPS**
+- CPU-seconds per second at peak: 70k × 0.020s = **1,400 CPU-seconds/sec = 1,400 cores busy**
+- At 70% target utilization: 1,400 / 0.7 ≈ **~2,000 cores needed**
+
+Scaled to typical cloud instances (e.g., c6i.4xlarge with 16 cores), that's **~125 instances**.
+
+## What strong answers add
+
+- The 20ms CPU time is service-layer only. Downstream DB calls, cache lookups, and external APIs add wall-clock time but not necessarily your CPU time. Distinguish CPU-bound vs IO-bound.
+- Memory per instance matters too. Sessions, local caches, and connection pools add memory per request. Rule of thumb: ~1 GB RAM per core for typical web services.
+- Auto-scaling reaction time: ~2-5 minutes to add instances. During sub-5-minute spikes (viral events), the existing fleet must absorb the load — budget an extra 30% for burst buffer.
+- Target 70% utilization because above ~80% CPU, queueing latency grows non-linearly (Little's Law). Running at 90% looks cost-efficient and feels terrible for users.
+- Compare to serverless: Lambda/Cloud Run scale per-request with no idle cost, but per-request cost is ~2-3× dedicated compute. Break-even is around 50-60% average utilization.

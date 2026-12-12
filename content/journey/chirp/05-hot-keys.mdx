@@ -1,0 +1,129 @@
+---
+slug: hot-keys
+journey: chirp
+part: 5
+title: How Chirp survived a viral hashtag
+chirpMoment: Month 9. A mid-size influencer pushes a hashtag — `#chirpstorm`. In 20 minutes, 300,000 posts carry it. One Redis key gets pounded. Everything else is idle.
+topic: hot-key-mitigation
+topics: [hot-key-mitigation, cache-stampede]
+---
+
+The alert came in at 2:34 PM on a Thursday, which was the sort of boring hour at which Maya had come to expect nothing dramatic from the system. She was on her second coffee. Priya was eating leftover dumplings at her desk. The office — still the one-room sublet, still the dumpster-view window — smelled, faintly, of soy sauce.
+
+The PagerDuty tone cut through it.
+
+**PAGERDUTY — warning — trend-page p99 above 400ms.**
+
+Maya opened Grafana. Priya set the dumplings down.
+
+"Trend page," Priya said, mouth half full. "Not timeline."
+
+"Timeline's green?"
+
+"Timeline is green. DMs green. Posts green. Images green. Signups green. Trend page is on fire."
+
+**2:36 PM.** Priya pulled up the Redis dashboard with the speed of someone who had, over the last three months, spent enough time staring at Redis dashboards to know their geography by heart. She clicked three times. She said, flat: "found it."
+
+The screen showed one row of the Redis cluster's per-key metrics, highlighted in a kind of accusatory yellow:
+
+```
+Key: hashtag:chirpstorm:posts
+Reads/sec: 142,000
+Writes/sec:   3,800
+CPU on shard holding this key:   97%
+CPU on other shards:             11%
+```
+
+Maya looked at it. The rest of the cluster — thirty-one other shards — was at roughly eleven percent CPU. One shard was at ninety-seven. One hundred and forty-two thousand reads a second on a single key.
+
+She exhaled slowly. "What is `chirpstorm`."
+
+Priya was already in a browser tab. "Hashtag. Started by a weather enthusiast account — about forty thousand followers — who tweeted" — she caught herself — "*chirped* a satellite image of a derecho forming over Kansas twenty-three minutes ago. People are reposting with their own storm footage. It's doing numbers."
+
+She tabbed over. The number was impressive. Twenty-three minutes. Three hundred thousand posts carrying the hashtag. The trend page for `#chirpstorm` was being refreshed by, as far as Redis could tell, every person on the planet with a browser and a nervous interest in weather.
+
+Maya pulled up the whiteboard. The one in this office, finally wall-mounted, which she had been slightly smug about for the last two months. She uncapped the marker.
+
+"Walk me through what's breaking."
+
+Priya didn't move from her seat; she just rotated the chair to face the whiteboard, which Maya had come to understand meant she was about to explain something slowly.
+
+"One Redis key. `hashtag:chirpstorm:posts`. Everything about the trend page — the list of recent posts with that tag, the post count, the sparkline — reads from that key. Every request to `/trending/chirpstorm` touches it. One hundred and forty-two thousand times a second. It's a single-threaded data structure on a single shard. It is, as of right now, the most popular byte sequence in our system."
+
+"The rest of the cluster."
+
+"Idle. This is a textbook hot key. We built a lovely distributed cache and then concentrated all the heat onto one atom of it."
+
+"Options."
+
+"Three, in increasing complexity. And we should probably do all three."
+
+Maya drew three stacked rectangles on the whiteboard. She labeled them `local`, `split`, `single-flight`. Then she turned around and gave Priya the marker.
+
+**Fix the first — the local cache.** Priya took the marker and talked as she drew. "The trend page content changes every few seconds. There is no legal reason it needs to be read fresh from Redis on every request. Each app server — we have about a hundred of them right now — can hold a small in-process LRU of the top fifty trending pages, refreshed every five seconds from Redis in the background. A hundred servers times one fetch per five seconds equals twenty fetches per second instead of one hundred and forty-two thousand."
+
+Maya did the math in her head. A ninety-nine point nine-eight percent reduction in reads. Which was the kind of number that felt like a trick until you understood that the trick was just *stop asking the question so often*.
+
+"Staleness."
+
+"Up to five seconds. For a trend page that updates on the scale of human eyeballs, five seconds of staleness is undetectable. We'll post that as the SLO: trend lists may be up to five seconds behind the firehose."
+
+She wrote, on the first rectangle: *5s LRU, per-server, top 50 trends*.
+
+**Fix the second — split the write key.** The writes were fewer — about thirty-eight hundred a second, writing new post IDs into the hashtag list — but every one of them was still landing on that one shard.
+
+"We can't split the read, because readers need a merged view. But we can split the write." Priya drew a fan on the board, one source splitting into thirty-two keys.
+
+```
+hashtag:chirpstorm:posts:0
+hashtag:chirpstorm:posts:1
+...
+hashtag:chirpstorm:posts:31
+```
+
+"Each write picks a shard by `random() % 32`. The writes spread across thirty-two Redis slots, one shard at most seeing a thirty-second of the load. Readers union all thirty-two when they read — but readers are cached locally now, so a union of thirty-two sets happens, in the whole fleet, twenty times a second. Trivial."
+
+"Why thirty-two."
+
+"Round number. Bigger than the number of posts per second we can imagine from a single hashtag. Smaller than the number of unions the local cache can do without noticing."
+
+Maya nodded. Priya wrote, on the second rectangle: *32-way key split, randomized writes, union reads*.
+
+**Fix the third — the thundering herd.** Priya was quiet for a moment, as if deciding whether to name the problem out loud.
+
+"There's a thing that will happen, every five seconds, that we should fix before it bites us."
+
+"Which is."
+
+"A hundred app servers each have their own LRU. They all expire the `chirpstorm` entry at roughly the same time. The next request on each server — about a hundred requests, fleet-wide, in the same millisecond — will see an empty cache and go fetch from Redis. Fine. But what if there are a thousand concurrent requests to the same server in that millisecond? All of them see the empty cache. All of them go to Redis. The local cache's whole purpose is defeated."
+
+"Single-flight."
+
+"Single-flight. When the local cache entry expires, exactly one goroutine per process fetches the fresh value. Any concurrent request for that key waits for the single in-flight fetch to return, then uses the result. No stampede. A hundred servers refresh once every five seconds, period. Even if each server is handling thousands of concurrent requests."
+
+She drew a small circle around a star on the third rectangle. *single-flight + optional TTL jitter*.
+
+**4:12 PM.** The three fixes shipped as a feature flag. The local cache went in first, which brought Redis reads down to twenty-three per second within a minute. The ninety-seven percent CPU shard dropped to twelve percent inside of ninety seconds and never came back up. The write split went in an hour later, which made the write load symmetric across the cluster. Single-flight went in the next morning, after a careful look at the Go concurrency primitives Priya did not entirely trust.
+
+Chirp survived `#chirpstorm`, and then `#chirpstorm` survived Chirp. The hashtag ran for another eleven hours. By midnight it had carried eight hundred thousand posts. The weather enthusiast account had gained twelve thousand new followers. The trend page served, in all, something like a hundred and fifty million views. Redis never saw more than a few hundred fetches per second for any key.
+
+**Thursday evening.** Maya was alone in the office — Priya had gone home around nine — and the architecture on the whiteboard had grown again. She counted the boxes: eleven. Postgres primary. Postgres read replica. Redis cluster. The nginx layer. The CDN ring. The fan-out job queue. The timeline ZSETs. Now the per-server LRU. The split hashtag keys. The single-flight guard. The trend-page builder.
+
+She looked at the whiteboard for a long time.
+
+Each of these boxes had been added in response to a specific pain. Each of them, taken on its own, was a defensible choice. Taken together, they had the quiet structure of a city that had grown around a riverbed. There was no master plan. There was a series of local fixes. There was, it occurred to her, a growing number of services that trusted each other in ways she had not yet audited.
+
+She wrote a note to herself in the corner of the whiteboard, in pen, where it would not be erased accidentally. The sentence was borrowed from something a senior engineer had said to her, once, early in her career. She wrote it the way you write something you suspect you will one day need.
+
+*What happens if one of these services starts to fail slowly?*
+
+She capped the pen. She shut the laptop. She went home.
+
+She was woken, nineteen days later, at 1:47 AM, by a push notification from PagerDuty.
+
+## The topics that fixed this
+
+- **[Hot-key mitigation](/topic/hot-key-mitigation)** — local cache, key splitting, randomized sharding, request coalescing.
+- **[Cache stampede](/topic/cache-stampede)** — single-flight, XFetch, TTL jitter.
+
+**What broke next**: a bad deploy at 1:47 AM.

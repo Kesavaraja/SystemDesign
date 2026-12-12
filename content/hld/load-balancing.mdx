@@ -1,0 +1,60 @@
+---
+slug: load-balancing
+title: Load Balancing
+level: HLD
+difficulty: Beginner
+tags: [traffic, scaling, failure]
+summary: Spread the work. The tricky parts are where to spread, how to pick, and what "healthy" means.
+nextLevel:
+  - rate-limiter-token-bucket
+---
+
+## The layers
+
+1. **DNS-level** (Route 53, Cloudflare): pick a region. Minutes-granularity failover.
+2. **Network / L4** (NLB, HAProxy TCP mode): route TCP connections. Doesn't inspect payloads. Very fast.
+3. **Application / L7** (ALB, Envoy, nginx): route HTTP based on path/header/method. Can retry, authenticate, rewrite.
+4. **Client-side** (gRPC with xDS, Finagle): the caller picks a backend directly using a service-discovery feed.
+
+Most real systems stack 3 of these.
+
+## The algorithms
+
+- **Round-robin:** fair when backends are identical and work is uniform. Falls apart otherwise.
+- **Least connections:** better when request durations vary.
+- **Power of two choices:** pick two at random, send to the less-loaded. Surprisingly effective, near-optimal, trivial to implement.
+- **Consistent hashing:** keep a given key on the same backend. Essential for sticky caches.
+- **Weighted:** manual tiering when backends have different capacity.
+
+## What healthy means
+
+A health check that only tests TCP connectivity misses half the problems. A good check:
+- Hits a real code path (not just `/health` returning `200`).
+- Checks downstream dependencies the service actually needs.
+- Has a dead-man's switch for "process is up but stuck."
+- Separates **liveness** (should we kill it?) from **readiness** (should we route to it?).
+
+<ProsCons
+  pros={[
+    "Horizontal scale: add a box, add capacity.",
+    "Failure isolation: one bad instance is one bad instance.",
+    "Rolling deploys without downtime.",
+    "Can shift traffic for canary / blue-green releases.",
+  ]}
+  cons={[
+    "New failure mode: the LB itself (though usually HA).",
+    "Session affinity is tempting and almost always a mistake.",
+    "Health-check misconfiguration is the classic outage source — every box shows healthy, nobody notices they're all serving 500s.",
+    "Thundering herd on restart: 1000 cold caches hit the DB at once.",
+  ]}
+  realWorld="AWS's internal services use an L7 LB that does zone-aware routing — if a zone shows elevated latency, traffic drains automatically. The original outage that drove this design: a bad health check marked every box in one zone healthy while they were all returning 500s to real traffic."
+/>
+
+## The stickiness trap
+
+Session affinity ("sticky sessions") routes the same user to the same backend. Tempting for in-memory caches. But:
+- Breaks horizontal scale (hot users land on hot boxes).
+- Breaks graceful deploys (sessions pin to backends that are shutting down).
+- Masks the real fix (externalize session state).
+
+Prefer **consistent hashing** (for cache-locality) or **stateless services with an external session store** (for simplicity).

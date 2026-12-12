@@ -1,0 +1,117 @@
+---
+slug: hybrid-logical-clocks
+title: Hybrid Logical Clocks (HLC)
+level: SD
+difficulty: Expert
+tags: [distributed, time, causality]
+prerequisites: [vector-clocks]
+summary: Physical time + logical counter. Close to wall clock, respects causality, bounded size. The practical compromise that CockroachDB, MongoDB, and YugaByte all picked over vector clocks.
+nextLevel:
+  - quorum-math
+  - raft-consensus
+---
+
+## Why neither pure approach works
+
+- **Wall clocks** are concise (one timestamp) but wrong — NTP drift, VM migration, clock skew.
+- **Lamport clocks** respect causality but drift arbitrarily far from wall clock. Comparing a Lamport timestamp to "what time is it now?" is meaningless.
+- **Vector clocks** are correct for partial order but grow linearly with the number of writers.
+
+HLC asks: can we get the best of each? A compact timestamp that's close to wall clock *and* respects causality.
+
+## The HLC algorithm
+
+Each node maintains `(l, c)` where:
+- `l` = max of physical time and max logical time seen.
+- `c` = logical counter used only when `l` is "stuck" waiting for physical time to catch up.
+
+On local event:
+```
+pt = Date.now()
+if pt > l:
+  l = pt
+  c = 0
+else:
+  c = c + 1
+```
+
+On send message → attach `(l, c)` to the message.
+
+On receive message `(l', c')`:
+```
+pt = Date.now()
+new_l = max(l, l', pt)
+if new_l == l == l':   c = max(c, c') + 1
+elif new_l == l:        c = c + 1
+elif new_l == l':       c = c' + 1
+else:                   c = 0   # pt won
+l = new_l
+```
+
+The `l` component tracks "best knowledge of physical time, including what any other node has told me." The `c` component only grows if wall clock can't be used to break the tie.
+
+## Properties you get
+
+1. **Close to wall clock.** If NTP is accurate within 10ms, HLC timestamps are within 10ms of wall clock.
+2. **Monotonic within a node.** `(l, c)` only increases, never jumps back.
+3. **Captures happens-before.** If event A causally precedes event B, HLC(A) < HLC(B) in lex order.
+4. **Compact.** One pair per node, not a vector per writer.
+5. **No synchronized clocks required.** NTP is helpful but not required for correctness.
+
+## What HLC gives you that NTP + physical time don't
+
+Example: two nodes, both reading wall clock `12:00:00.100`. Node A writes event X. Node A sends to Node B. Node B's wall clock reads `12:00:00.095` (5ms behind).
+
+- With pure wall-clock timestamps: B records event Y (the "receive X" event) at `12:00:00.095`, making Y appear to have happened *before* X. Causality inverted.
+- With HLC: B's `l` jumps to max(0.095, A's 0.100) = 0.100. The c counter prevents equality. Y gets HLC `(0.100, 1)`, strictly after X's `(0.100, 0)`.
+
+Wall-clock-only storage misorders causally-related events. HLC does not.
+
+## Where HLC shows up
+
+- **CockroachDB**: HLC is the backbone of transaction ordering. Every write gets an HLC timestamp; reads see a consistent snapshot across shards.
+- **MongoDB** (since 3.6): HLC powers replica-set oplog ordering and causal consistency.
+- **YugaByte DB**: same.
+- **Google Spanner**: uses TrueTime instead — bounded uncertainty on physical time (via GPS/atomic clocks) rather than HLC. Different compromise.
+
+## HLC vs TrueTime vs vector clocks
+
+| | Size | Close to wall clock | Causally correct | Needs special hardware |
+|---|---|---|---|---|
+| **Wall clock** | 8 B | ✅ | ❌ | ❌ |
+| **Lamport** | 8 B | ❌ | ✅ | ❌ |
+| **[Vector clocks](/topic/vector-clocks)** | O(N) | ❌ | ✅ | ❌ |
+| **HLC** | 16 B | ✅ (within NTP skew) | ✅ | ❌ |
+| **TrueTime (Spanner)** | 16 B | ✅ (within 1-5ms) | ✅ | GPS + atomic clocks |
+
+HLC is the practical sweet spot for most distributed databases. TrueTime is better but requires infrastructure most teams can't build.
+
+## Limits to know
+
+- **Within a run.** HLC monotonicity holds only while the process runs. After restart, you must read the max HLC from stable storage before issuing new timestamps, or risk emitting duplicates.
+- **Drift from reality.** HLC can race ahead of wall clock if many messages arrive quickly. The `c` counter grows; the reported HLC time can be ahead of actual wall clock for a while.
+- **Not full linearizability.** HLC orders causally-related events. Concurrent events that never exchanged messages are still comparable by `(l, c)` but that order is implementation-dependent, not semantically meaningful.
+- **Clock jump protection needed.** If wall clock jumps backward (NTP correction), node must freeze at the last known HLC and let `c` grow until wall clock catches up.
+
+<ProsCons
+  pros={[
+    "Close to wall clock — timestamps are human-readable and compare against real time usefully.",
+    "Preserves causality — happens-before relationships survive the timestamps.",
+    "Constant size (16 bytes) regardless of fleet size.",
+    "No hardware dependency, works on commodity clouds.",
+  ]}
+  cons={[
+    "Not strongly linearizable — concurrent events get a total order, but one that's arbitrary.",
+    "Requires reading stable storage at startup to avoid emitting past timestamps again.",
+    "Can drift ahead of wall clock under high message rates.",
+    "Harder to debug than wall clock — the counter changes 'time' in ways that look arbitrary.",
+  ]}
+  realWorld="CockroachDB's 2016 blog post 'Living Without Atomic Clocks' lays out why they picked HLC over TrueTime — Spanner's clocks required deploying hardware; HLC runs on any cloud. MongoDB's 4.0 causal consistency is implemented on top of HLC in the oplog. YugaByte follows the same playbook. Google Spanner's TrueTime remains the gold standard for single-digit-millisecond cross-region transactions."
+/>
+
+## Interview pitfalls
+
+- Treating wall clocks as reliable for ordering. NTP drift makes this subtly wrong, and HLC is the cheap fix.
+- Over-reaching for vector clocks when HLC would do. Vector clocks are correct but their size is painful.
+- Claiming HLC solves linearizability. It handles causality, not full serial order across concurrent events.
+- Forgetting the restart case. HLC needs a persistence boundary or it can emit past timestamps.

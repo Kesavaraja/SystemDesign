@@ -1,0 +1,25 @@
+---
+slug: whatsapp-messages-per-second
+title: WhatsApp — messages per second globally
+prompt: WhatsApp has ~2B users. Median user sends ~50 messages/day across 1:1 and group chats. Peak traffic is ~3× average. Estimate steady-state and peak messages/second. Then estimate total storage for 1 year assuming median message is 100 bytes.
+expectedRange: 1-3M msgs/sec peak
+category: qps
+hints:
+  - Messages/day → divide by 86400 for average per second.
+  - Peak is 3× average.
+  - Storage = daily msg count × bytes/msg × 365.
+---
+
+## Reference working
+
+- Daily messages: 2B × 50 = **100B messages/day**
+- Average: 100B / 86,400 s ≈ **~1.15M msgs/sec**
+- Peak at 3×: **~3.5M msgs/sec**
+- Storage/year: 100B × 100 B × 365 = **~3.6 PB/year** raw
+- With metadata + replication (3×) + delivery acks, **~15 PB/year effective**
+
+## What strong answers add
+
+- Note the group fan-out multiplier. If 10% of messages go to groups averaging 50 members, server-side routing events are **~50M fan-out/sec peak** — the real scale number.
+- WhatsApp's design deletes messages from servers once delivered, so storage is a fraction of this.
+- Peak windows in specific regions (New Year's Eve messaging surge — ~10× normal in parts of Asia) can spike beyond 3×.

@@ -1,0 +1,27 @@
+---
+slug: live-event-spike
+title: Live event spike — Super Bowl halftime load
+prompt: A streaming service normally serves 5M concurrent viewers in the US at Sunday evening peak. During the Super Bowl halftime show, concurrent US viewership jumps to ~30M. Streams are 1080p at 5 Mbps. Estimate the peak bandwidth spike and the number of origin servers needed to handle direct origin load if CDN hit rate drops from 99% to 92% during the surge.
+expectedRange: 25-35 Gbps origin bandwidth
+category: capacity
+hints:
+  - Peak viewers × bitrate = total bandwidth.
+  - Origin load = total bandwidth × (1 - hit rate).
+---
+
+## Reference working
+
+- Peak viewers: 30M concurrent
+- Aggregate bandwidth: 30M × 5 Mbps = **150 Tbps** (served from CDN)
+- Origin fraction at 92% hit rate: 8% miss → **~12 Tbps origin egress**
+- Origin fraction at 99% hit rate (normal): 1% → **~1.5 Tbps origin egress**
+- Spike at peak: **8× normal origin load**
+- Per origin server (assume 10 Gbps NIC, 70% utilization): **~1,700 origin servers needed** at peak, ~215 at normal
+
+## What strong answers add
+
+- The 7% cache-hit-rate drop is caused by all viewers starting the same stream at the same time — cold cache for the new segments. Pre-warming the CDN ~1 min before halftime cuts this.
+- Return traffic (acks, requests) is negligible vs. video bytes; model as one-way.
+- Autoscaling has a ~2-5 minute lag for spinning up new origin pods. Must over-provision 2-3× steady state before the event starts.
+- The CDN itself must handle 150 Tbps spike in US alone. That's ~15% of US residential internet capacity for a 15-minute window — major CDNs (Fastly, Cloudflare, Akamai) pre-negotiate capacity for known events.
+- Related: NBC's Super Bowl 2024 stream peaked at 24M concurrent — the number has grown year over year as cord-cutting continues.

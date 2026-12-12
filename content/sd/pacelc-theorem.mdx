@@ -1,0 +1,83 @@
+---
+slug: pacelc-theorem
+title: PACELC Theorem
+level: SD
+difficulty: Expert
+tags: [distributed, consistency, latency]
+prerequisites: [cap-theorem]
+summary: CAP's grown-up version. During a Partition, choose A or C. Else, choose Latency or Consistency. The second clause is where real systems spend 99.9% of their time.
+nextLevel:
+  - consistency-models
+  - quorum-math
+---
+
+## CAP wasn't the whole story
+
+CAP tells you what happens during a network partition. But partitions are rare — minutes per year, not hours per day. CAP leaves unanswered: *what tradeoff do you make in the common case, when the network is healthy?*
+
+PACELC fills the gap:
+
+> **If Partition, pick Availability or Consistency. Else, pick Latency or Consistency.**
+
+Two choices, not one. The second choice is the one you actually live with.
+
+## The four combinations
+
+| | On Partition (P) | Else (E) | Example |
+|---|---|---|---|
+| **PA/EL** | A | L | DynamoDB default, Cassandra, Riak |
+| **PA/EC** | A | C | — rare; most AP systems also pick L |
+| **PC/EL** | C | L | MongoDB, Google Spanner with bounded staleness |
+| **PC/EC** | C | C | Spanner with strong read, VoltDB, traditional RDBMS with sync replica |
+
+- **PA/EL** systems prioritize fast, always-on reads. Staleness is possible even without a partition.
+- **PC/EC** systems prioritize correctness always. Reads can block if the leader isn't reachable, even in healthy operation.
+
+## Why the "else" matters more
+
+Say a system is PA/EL. In normal operation, a read that could be strongly consistent (go to the leader, wait for ack) is routed to the nearest replica for speed. That replica might be seconds behind. The staleness happens 100% of the time the system is healthy — which is essentially all the time.
+
+Contrast: a PC/EC system makes every read pay for the leader round-trip, even when the network is perfect. Correctness all the time, latency all the time.
+
+The CAP-only question "AP or CP?" misses this entirely.
+
+## Tuning per-request
+
+Modern systems make the choice *per read*, not per system.
+
+- **Cassandra**: consistency level per query — `ONE` (PA/EL), `QUORUM` (PC/EC), `LOCAL_ONE`, `EACH_QUORUM`.
+- **DynamoDB**: `ConsistentRead: true/false` per `GetItem`.
+- **MongoDB**: read concern (`local`, `majority`, `linearizable`) and write concern (`w: 1`, `w: majority`).
+- **Spanner**: strong vs stale (`exact_staleness`, `max_staleness`).
+
+Put the hot read path on `EL`; put the money path on `EC`. One system, both tradeoffs.
+
+## PACELC in practice — the real design question
+
+1. **How often are you partitioned?** Rare. PA/PC matters for minutes per year.
+2. **How often do you read?** Billions of times per day. EL/EC matters constantly.
+3. **What breaks if a read is 2 seconds stale?** If "nothing" — go EL. If "we overdraw an account" — go EC for that read.
+4. **How much latency does EC actually cost?** 10ms for same-region leader reads, 100ms for cross-region. Measure before deciding.
+
+<ProsCons
+  pros={[
+    "Frames the real tradeoff — latency vs consistency in healthy operation — that CAP skips.",
+    "Captures why same-database tuning matters (per-request consistency choice).",
+    "Makes the DynamoDB vs Spanner comparison precise: PA/EL vs PC/EC.",
+    "Encourages measuring EC cost rather than assuming consistency is 'too slow.'",
+  ]}
+  cons={[
+    "Four-letter acronyms obscure what's really a continuous spectrum of staleness.",
+    "Doesn't quantify — a 'C' read might be 2ms or 2s depending on implementation.",
+    "Still oversimplifies: real systems have many consistency models in parallel.",
+    "Less memorable than CAP, so the industry under-uses it.",
+  ]}
+  realWorld="Google Spanner is the canonical PC/EC system — TrueTime bounds give linearizable reads globally at ~50ms p99. Cosmos DB exposes five consistency levels per request (strong, bounded-staleness, session, consistent-prefix, eventual) — PACELC as a product knob. AWS DynamoDB defaults to eventually-consistent reads (PA/EL) because consistent reads cost 2× the RCU; teams routinely get that wrong and pay 2× more than needed."
+/>
+
+## Interview pitfalls
+
+- Reciting CAP and stopping. The interviewer wants the latency tradeoff too.
+- Treating consistency as binary. The spectrum is the point.
+- Not tuning per-request. "The whole system is strongly consistent" is both expensive and usually wrong.
+- Ignoring geography. Cross-region EC is 100× more expensive than same-region EC; the choice flips at distance.

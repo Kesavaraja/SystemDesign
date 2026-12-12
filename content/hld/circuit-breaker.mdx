@@ -1,0 +1,91 @@
+---
+slug: circuit-breaker
+title: Circuit Breaker
+level: HLD
+difficulty: Intermediate
+tags: [resilience, failure-isolation, degradation]
+prerequisites: [load-balancing]
+summary: Stop hammering a failing dependency. Fail fast, recover slowly, protect the caller from cascading death.
+nextLevel:
+  - bulkhead-isolation
+  - rate-limiter-token-bucket
+---
+
+## The problem it solves
+
+Service A calls service B. B is dying — slow, timing out, returning 500s. A keeps retrying. Threads pile up on A waiting for B. A runs out of threads. A dies. B's problem just became A's problem, then A's callers' problem. **Cascading failure.**
+
+A circuit breaker sits between A and B. When B starts failing, the breaker trips. A's calls to B now return an error *immediately*, without hitting B. A keeps serving everything else. B gets time to recover without 10× traffic amplifying its pain.
+
+## The three states
+
+```
+             failures ≥ threshold
+   [CLOSED]  ────────────────────► [OPEN]
+      ▲                              │
+      │                              │ after cooldown
+      │  success                     ▼
+      └────────────── [HALF-OPEN]  ◄──┘
+                           │
+                           │ failure
+                           ▼
+                        [OPEN]
+```
+
+- **Closed.** Normal. Requests pass through. Track failures.
+- **Open.** Broken. Requests fail immediately. No calls to B.
+- **Half-open.** After a cooldown (typically 10–60s), let one or a few requests through. If they succeed, close the breaker. If any fails, back to open.
+
+## Picking the thresholds
+
+- **Failure threshold.** Options: count (`5 failures in 10s`), rate (`>50% of last 20 calls failed`), or both. Netflix's Hystrix defaulted to 50% error rate with min 20 requests — the "min requests" guard matters, otherwise one failed call during low traffic trips you.
+- **Cooldown.** Short enough that recovery is detected quickly, long enough that you don't hammer a struggling B. 30s is a common default.
+- **Half-open probe count.** 1 is safest. More = faster recovery detection at the cost of mini-herds.
+
+## What counts as a failure?
+
+Not just exceptions. Also:
+- Timeouts (usually more important than errors).
+- HTTP 5xx (503 especially).
+- Slow responses beyond a p99 budget (optional, aggressive).
+
+**Not** failures: validation errors from the caller (400s), expected not-found (404s), rate-limited by B deliberately (429s). These are *client* problems, not *dependency* problems.
+
+## Where to put it
+
+- **Per dependency, per instance.** One breaker per (A, B-instance) pair. If B has 3 replicas and one is bad, breaking just that one preserves the others.
+- **In the client library**, not the server. The server can't trip a breaker on its own callers; only the caller knows its own retry budget.
+- **Inside a bulkhead.** [Bulkhead isolation](/topic/bulkhead-isolation) and circuit breaker are complementary: bulkhead bounds the damage, breaker stops it.
+
+## Fallbacks
+
+When the breaker is open, A still has to respond to its callers. Options:
+1. **Error fast.** Return 503, let the caller handle it. Honest, simple.
+2. **Stale cache.** Serve the last-known value. Great for reads, dangerous for writes.
+3. **Default response.** Return a sensible empty/default (empty recommendation list, default pricing). Hides the problem but preserves UX.
+4. **Queue for later.** Writes only — accept, queue, process when B recovers. Needs idempotency.
+
+Pick per-operation, not per-service.
+
+<ProsCons
+  pros={[
+    "Stops cascading failure — the single biggest resilience win per line of code.",
+    "Fails fast: broken dependency returns in <1ms instead of 30s timeout.",
+    "Lets the downstream recover without traffic amplification.",
+    "Pairs naturally with fallbacks for graceful degradation.",
+  ]}
+  cons={[
+    "Tuning thresholds is empirical — wrong settings trip during healthy spikes.",
+    "Per-instance breakers add state that must be shared across worker threads (not across hosts).",
+    "Users still see errors; the breaker just moves them from timeout to immediate fail — fallbacks are what the user feels.",
+    "Hides problems from monitoring unless breaker-trips are themselves alerted on.",
+  ]}
+  realWorld="Netflix open-sourced Hystrix in 2012 after cascading failures brought down parts of the site. By 2018 they moved to resilience4j and adaptive concurrency (Vegas), where the breaker + bulkhead is implicit in a concurrency-limit controller. Shopify's Semian wraps every Rails call to Redis, memcached, and MySQL in a breaker — it's how they survived the 2021 BFCM peak when one shard flapped."
+/>
+
+## Interview pitfalls
+
+- Confusing a circuit breaker with a retry. Retries attack the same failing service harder; breakers do the opposite.
+- Putting the breaker on the server. The caller must be the one that trips.
+- Forgetting to monitor breaker state. An open breaker means a dead dependency; you want to know.
+- Treating 4xx as failures. Only infrastructure failures should trip a breaker; business errors should pass through.

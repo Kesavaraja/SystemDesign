@@ -1,0 +1,98 @@
+---
+slug: design-youtube
+title: Design YouTube
+prompt: Design a video-sharing platform. Users upload videos (any length, up to 4K), the system transcodes to multiple bitrates, serves to a global audience, and ranks recommendations. 500 hours of video uploaded per minute, 1B hours watched per day.
+summary: Two systems in one — an upload/transcode pipeline and a global streaming CDN. Both are at the limit of what a single architecture can handle.
+references:
+  - cdn-architecture
+  - event-driven-architecture
+  - sharding-strategies
+  - fan-out-write-vs-read
+rubric:
+  - Sized ingestion bandwidth, storage, and watch bandwidth.
+  - Treated upload and watch as separate pipelines with different SLAs.
+  - Named the transcoding architecture (chunking, parallel workers).
+  - Designed the streaming layer around adaptive bitrate (HLS/DASH) + CDN.
+  - Mentioned recommendations as a separate ranking service.
+  - Discussed metadata vs binary storage as different problems.
+---
+
+## Numbers first
+
+- 500 hours/min × 60 min/hr = 30,000 min of video uploaded per hour = **720,000 min/day** = 12,000 h/day.
+- At 1 GB/hour raw (1080p, before transcoding) = **12 PB/day raw**. Across 7 bitrates after transcoding (144p–4K): ~50 PB/day stored. One year: ~18 EB.
+- Watch: 1B h/day × ~3 Mbps avg bitrate = **~400 Tbps aggregate peak** served from CDN.
+- Metadata: 500k uploads/day, 10B watch events/day.
+
+**Upload is PB/day; watch is Tbps.** They are different problems that share a catalog.
+
+## Upload pipeline
+
+```
+Client → Resumable upload (TUS / S3 multipart) → Raw object store
+                                                      │
+                                           "upload complete" event
+                                                      │
+                                                 transcode worker pool
+                                                      │
+                            ┌─────────────────────────┼─────────────────────────┐
+                            ▼                         ▼                         ▼
+                      144p segments            720p segments              4K segments
+                           │                         │                         │
+                           └─────────┬───────────────┴─────────────────────────┘
+                                     ▼
+                              manifest (HLS/DASH)
+                                     │
+                                     └─► CDN warmup + available-to-serve event
+```
+
+- **Chunked upload** — split client-side into 10 MB chunks, upload in parallel, resume on failure.
+- **Chunked transcode** — split the video into GOP-aligned segments (typically 2-10s), transcode each segment independently in parallel. 10× faster than linear transcoding for long videos.
+- **Pre-generate thumbnails + storyboards** during the transcode pass.
+
+Transcoding is CPU-heavy. A 1-hour 4K video at 1× realtime = 3600 CPU-seconds per bitrate × 7 bitrates = ~7 CPU-hours. Parallel chunking brings wall-clock to minutes.
+
+## Watch pipeline
+
+HLS or DASH adaptive bitrate. The player requests a short segment (say 6s) at a time; switches bitrate based on measured bandwidth and buffer health.
+
+- **Manifest** (`.m3u8` or `.mpd`) lists segment URLs per bitrate.
+- **Segments** are small (hundreds of KB to few MB each), heavily cacheable at the edge.
+- **CDN** serves segments; origin is nearly cold-cache.
+
+### Why CDN is the whole game
+
+A popular video gets 10M views/day. A 1-hour video at 3 Mbps = 1.35 GB. If every view hit origin: 13.5 PB/day of egress for *one video*. The CDN absorbs ~99% of that.
+
+Netflix built their own CDN (Open Connect) to cut peering costs; YouTube uses Google's global edge. Both place caches *inside* ISP networks.
+
+## Metadata catalog
+
+- **Video metadata**: title, description, uploader, tags, visibility, monetization. Sharded DB by `video_id`.
+- **View counts**: approximate, eventually consistent. Updates batched; rendered via HLL or Count-Min — see [probabilistic counters](/topic/probabilistic-counters).
+- **Comments + likes**: separate services, event-driven updates to the aggregates.
+- **Search index**: separate ingestion pipeline from metadata DB (CDC) → Elasticsearch.
+
+## Recommendations
+
+A whole product on its own. At L5/L6, name the pipeline:
+
+1. **Candidate generation.** User's history + similar users' history + trending → ~500 candidates. Two-tower retrieval model.
+2. **Ranking.** Deep model scores each candidate on ~1000 features. Top 50 returned.
+3. **Re-ranking for diversity, freshness, business rules.**
+
+Feature store (Redis) is on the hot path. Ranker latency budget ~200ms.
+
+## What I'd flag as risks
+
+- **Thumbnails become hot keys.** The first frame of a trending video — one URL, millions of requests. Edge cache + long TTL + hash-versioned URL.
+- **Live streaming is a different architecture.** Live has ~3-10s latency floor (ingest → transcode → distribute). Low-latency live (sub-second) needs WebRTC or LL-HLS.
+- **Copyright content ID.** Matches uploads against known content at ingest. Massive pipeline on its own — PhotoDNA for images, ContentID for video.
+- **Age-gated / region-restricted content.** CDN must honor policy; signed URLs with expiry.
+
+## Interview pitfalls
+
+- One architecture for upload + watch. They need different SLAs and different infra.
+- Not naming HLS/DASH. 'Stream the video' is not an answer — adaptive bitrate chunked HTTP is.
+- Treating recommendations as a database query. It's an ML pipeline with its own feature store and training cadence.
+- Ignoring the CDN math. Without CDN, origin egress alone eats the bill.

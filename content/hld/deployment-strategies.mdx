@@ -1,0 +1,159 @@
+---
+slug: deployment-strategies
+title: Deployment Strategies — Blue/Green, Canary, Shadow
+level: HLD
+difficulty: Intermediate
+tags: [delivery, rollout, risk]
+prerequisites: [load-balancing]
+summary: Four ways to replace running code. Each trades downtime, cost, and risk differently. Picking wrong means either expensive infra or a 2 am rollback.
+nextLevel:
+  - feature-flags
+  - slos-and-error-budgets
+---
+
+## The problem
+
+You have N instances of a service running version v1. You want to replace them with v2. Options differ in how many versions run simultaneously, who sees which version, and what happens if v2 is broken.
+
+## Rolling deployment
+
+Replace one instance at a time. The old is terminated, new instance starts, LB sends it traffic, repeat.
+
+```
+[ v1 v1 v1 v1 v1 ]    start
+[ v2 v1 v1 v1 v1 ]    one instance swapped
+[ v2 v2 v1 v1 v1 ]
+...
+[ v2 v2 v2 v2 v2 ]    done
+```
+
+- Default for Kubernetes `kubectl rollout`.
+- No extra infra — same number of instances throughout.
+- Both versions serve traffic during the roll; must be API-compatible.
+- Rollback = reverse the roll. Slow.
+- Zero downtime if health checks are set right.
+
+Best for: most services. The default.
+
+## Blue/green deployment
+
+Run two complete environments. Blue (current v1) serves 100%. Deploy v2 to green. Run smoke tests. Flip the LB. Green now serves 100%.
+
+```
+Blue  (v1):  LB → [v1 v1 v1 v1 v1]   serving 100%
+Green (v2):  [v2 v2 v2 v2 v2]          deployed, not serving
+
+      ... flip ...
+
+Blue  (v1):  [v1 v1 v1 v1 v1]          deployed, not serving
+Green (v2):  LB → [v2 v2 v2 v2 v2]   serving 100%
+```
+
+- Rollback is instant — flip LB back.
+- Costs 2× infra during the window.
+- The flip is atomic — no mixed-version serving.
+- DB migration is the hard part: both versions need to handle the schema.
+
+Best for: critical services where "atomic switch + fast rollback" justifies the infra cost.
+
+## Canary deployment
+
+Roll out v2 to a small percentage. Watch metrics. If healthy, roll out to more. If bad, roll back the small percentage.
+
+```
+      5% ─────────► v2 (canary)
+     95% ─────────► v1 (baseline)
+     
+     observe metrics for 15 min
+     
+     25% ─────────► v2
+     75% ─────────► v1
+     
+     observe...
+     
+    100% ─────────► v2
+```
+
+Stages are typical: 1% → 5% → 25% → 50% → 100%. Promotion is manual or automated (Argo Rollouts, Flagger).
+
+- Real user traffic surfaces problems that staging misses.
+- Rollback contains only canary traffic.
+- Takes longer than rolling — stages add hours.
+- Requires per-stage metrics comparison (v2 error rate vs v1 error rate).
+
+Best for: services where the risk of v2 is non-trivial. Default at scale.
+
+## Shadow (mirror) deployment
+
+Copy production traffic to v2 without responding to the user from it. V1 still serves the user; v2 processes the same request in the background. Compare outputs.
+
+```
+      User request ──► LB ──► v1 ──► response to user
+                           │
+                           └──► v2 (shadow, response discarded)
+```
+
+- Zero user risk — v2 never sees a user.
+- Perfect for testing read-only code paths.
+- Useless for writes — v2 would double-write.
+- Expensive — doubles compute cost.
+- Data dependency challenges: v2 needs access to prod data but must not mutate.
+
+Best for: refactors that change internal behavior but shouldn't change externally-visible outputs. Query optimization, model rewrites.
+
+## Comparison
+
+| | Infra cost | Rollback speed | User-risk during rollout | Mixed-version serving |
+|---|---|---|---|---|
+| **Rolling** | 1× | Slow (reverse roll) | Low (small % each step) | ✅ |
+| **Blue/green** | 2× | Instant (flip LB) | Only on flip | ❌ |
+| **Canary** | ~1.05× | Fast (drain canary) | Contained to canary % | ✅ |
+| **Shadow** | 2× | N/A (not user-serving) | None | N/A |
+
+## Database migrations — the hard part
+
+Deployment strategy breaks down over schema changes. Rules:
+
+- **Expand-then-contract.** Phase 1: deploy v2 code that handles both old and new schemas. Phase 2: run the migration (add column, write to both). Phase 3: deploy v3 code that only uses the new schema. Phase 4: drop the old column.
+- **Never deploy a code change that requires an immediate schema change.** The migration is one deploy, the code is another.
+- **Backfills are slow.** Column default for existing rows must be the same forever, or do a background backfill before the migration enables it.
+- **Breaking changes**: `DROP COLUMN`, `ALTER COLUMN TYPE`, `ADD NOT NULL` — multi-deploy choreography.
+
+## Rolling back
+
+The worst time to figure out rollback is 3 am during an incident.
+
+- **Automated rollback**: Argo Rollouts, Flagger can auto-rollback on metric breach. Set thresholds pre-launch.
+- **Manual rollback**: a one-command runbook. No file edits, no PRs. Just a command.
+- **Rollback window**: how long can you roll back? If it's 15 minutes because the DB migration ran, your real rollback mechanism is a feature flag, not a deploy.
+- **Feature flag pairing**: see [feature flags](/topic/feature-flags). Deploy dark, enable with a flag. Rollback = flip the flag. Faster than any deployment strategy.
+
+## What breaks in each
+
+- **Rolling**: a bug in v2 pollutes the active cluster. During the roll, some users get v1, some v2 — confusing.
+- **Blue/green**: schema changes between blue and green can corrupt data. DB state outlasts the switch.
+- **Canary**: metric comparison requires traffic parity. Small canary + rare bug = never visible.
+- **Shadow**: write amplification, data isolation leaks, double-billing side effects.
+
+<ProsCons
+  pros={[
+    "Rolling is good enough for ~80% of services.",
+    "Canary catches real-traffic bugs that staging never sees.",
+    "Blue/green buys instant rollback for critical services.",
+    "Feature flags combined with any strategy decouples code deploy from release.",
+  ]}
+  cons={[
+    "2× infra (blue/green, shadow) is real money at scale.",
+    "Mixed-version serving (rolling, canary) requires API compatibility you can't always guarantee.",
+    "DB migrations constrain everything — no strategy fully solves them.",
+    "Automated rollback thresholds are hard to tune; false positives cause production flaps.",
+  ]}
+  realWorld="Netflix pioneered canary analysis via Kayenta (open-sourced with Spinnaker) — automated statistical comparison of canary vs baseline metrics. Facebook ships 2-3 code pushes per day to their global fleet via rolling canary with ML-driven anomaly detection. Amazon's retail deploys use cell-based architecture where each cell is independently blue/green — blast radius contained to one cell. Google's deploys combine canary + progressive feature-flag rollout; the deploy itself is dark until feature-enabled."
+/>
+
+## Interview pitfalls
+
+- Picking one strategy without context. The right answer is often 'rolling for most services, canary for critical ones, feature flag for user-facing changes.'
+- Ignoring the DB migration. All strategies break here equally.
+- No rollback story. 'We'll just deploy again' is slow and wrong under pressure.
+- Assuming staging = production. Shadow deployment exists because they aren't.

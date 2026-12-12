@@ -1,0 +1,116 @@
+---
+slug: distributed-lock
+journey: drift
+part: 4
+title: How a distributed lock stopped two riders from booking the same driver
+chirpMoment: Month 6. A driver reports "I accepted one ride and three seconds later another one popped up — same car, two riders." The race condition is in production, has been for a while, and now the complaints are coming in.
+topic: distributed-lock
+topics: [distributed-lock, idempotent-consumer]
+---
+
+**Monday, 9:04 AM.** Meera forwarded a WhatsApp message that was mostly a screenshot — a driver named Nitin, standing at Vile Parle station, holding up two phones and a confused expression. His own driver app showed one ride, accepted. A rider he had never met was walking toward his auto rickshaw. The rider was holding up his *own* phone, which showed the same auto number plate and a trip in progress.
+
+Two riders. One driver. Both of them telling the system they had him.
+
+Nitin's message said: *Madam, who is my passenger? Please tell.*
+
+Meera's reply said: *Both of them, apparently.*
+
+Arjun saw the thread from the back of a Blue Tokai. He put his coffee down.
+
+He had worried about this specific shape of bug for months. The matching flow, as he had drawn it for Meera on a napkin back in the early weeks, looked innocent:
+
+```
+1. Rider books → find nearest available driver → send offer
+2. Driver taps accept → UPDATE drivers SET available=false, ride_id=X
+```
+
+The race lived between step 1 and step 2, in a window of maybe three seconds. If two riders pressed *book* within that window, the matching service — reading the drivers table — saw the same *nearest available driver* for both. Both got the offer on the driver's screen (the second offer overwrote the first, visually, so Nitin only saw one). But the backend accepted both rider's rows into the `rides` table because the check-and-set was in application code and nobody had made the check atomic.
+
+The data layer was consistent. The application layer was lying to rider #2.
+
+He opened the matching service code and found exactly what he knew he would find. A read of the drivers table, in memory, a Node function selecting the nearest, then an UPDATE without a predicate. The UPDATE won whichever one Postgres happened to run first. Nothing in the UPDATE said *only if this driver is still available*.
+
+He texted Meera. *I know where the bug is.*
+
+*How long?*
+
+*An hour for the small fix. A week for the real one.*
+
+**11:00 AM. The small fix.** He rewrote the accept into a conditional update. Six lines of SQL that made the whole race disappear for 95% of cases:
+
+```sql
+UPDATE drivers
+SET available = false, ride_id = $ride_id
+WHERE id = $driver_id
+  AND available = true
+RETURNING id;
+```
+
+If the returned row was empty, someone had already taken the driver. The matcher caught the empty return, apologized to the rider, and retried with the next-nearest driver. Optimistic concurrency, one query, atomic at the database. He deployed it before lunch.
+
+The reports stopped coming in that afternoon. Nitin got back to his usual ten rides a day. Arjun could have called it done.
+
+He did not call it done.
+
+**Tuesday evening.** Over a dinner of mutton dosa at the Vinayaka in Lower Parel, he drew the shape of what he still didn't like on the back of a paper napkin and slid it toward Meera.
+
+"Here's the thing," he said. "Bandra on a Friday night. Twenty riders booking inside the same half-second. Fifty drivers nearby. Everyone racing. Even with the conditional UPDATE, we get a thundering herd — every rider tries the same top candidate, 19 of them lose, they all retry with the second-best, 18 lose, and so on. Technically correct. Operationally, a hot mess. Worst-case Postgres write latency climbs because of the retry traffic."
+
+"So you want a real lock."
+
+"I want a lock around the whole offer-and-accept window. Not just the write."
+
+"How long is the window."
+
+"Fifteen seconds. We send the offer to the driver, they have fifteen seconds to accept or it lapses."
+
+Meera turned the napkin around and drew a box around the fifteen seconds. "So during those fifteen seconds, nobody else can even *try* this driver."
+
+"Right. The driver is logically locked."
+
+**Thursday.** He wrote the lock service as a thin wrapper around Redis `SET`.
+
+```
+SET lock:driver:{driver_id} {requester_id} NX PX 15000
+```
+
+`NX` — only set if the key does not already exist. `PX 15000` — auto-expire in fifteen seconds. If Redis returned `OK`, you had the lock. If it returned `nil`, somebody else did.
+
+The matching service acquired the lock before sending the offer. Held it while the driver decided. Released it on acceptance (after the DB update) or on timeout or on decline. The 15-second TTL was the safety rope: a crashed matcher couldn't hold a driver captive forever.
+
+He deployed it on a Thursday evening, which he considered an aggressive choice, but he wanted the Friday night traffic as a test. The thundering herd didn't materialize. Riders got clean assignments. Drivers got a single offer at a time.
+
+**The subtle piece — fencing tokens.** He didn't write about this to Meera right away because he hadn't yet seen it break, and he wanted to see it break first. The failure mode is beautiful in the way only distributed-systems failures are.
+
+Imagine the matcher acquires the lock at 09:00:00. Its process stalls — long GC pause, a slow Redis call, doesn't matter. The 15-second TTL expires at 09:00:15 and the lock is released. A second matcher legitimately acquires the lock at 09:00:16. It finishes its work. And *then* the first matcher wakes up, at 09:00:17, and completes its own flow — writing to the drivers table as though it still held the lock. The lock was gone. The matcher didn't know.
+
+He'd read about the fix in Martin Kleppmann's blog post the year before. He implemented it on a Sunday afternoon. Each lock acquisition got a monotonically-increasing **fencing token** from Redis's `INCR`. The database update checked the token against the one stored on the driver's row: *only accept this update if your token is at least as large as the one I already have*.
+
+```sql
+UPDATE drivers
+SET available = false, ride_id = $ride_id, lock_fence = $token
+WHERE id = $driver_id
+  AND available = true
+  AND lock_fence <= $token
+RETURNING id;
+```
+
+A stale matcher woke up with an old token and lost. Even in the pathological case, the database refused to be lied to.
+
+He drew the full picture on the whiteboard that night — the lock, the token, the UPDATE, the rejection — and stood back from it for a minute. He thought about Nitin at Vile Parle holding up two phones. The system had been lying in a specific way, and the fence was the specific thing that stopped it.
+
+Meera came by on Monday with coffee and read the whiteboard. "Why do we need both."
+
+"Because the Redis lock is the usual path and it's cheap. The fence is the belt and suspenders. The lock keeps the herd away. The fence stops the one broken member of the herd from doing damage anyway."
+
+She nodded. "Belt. Suspenders. What's next."
+
+"A music festival," he said, only half joking. He did not know at the time how right he would be.
+
+## The topics that fixed this
+
+- **[Distributed lock](/topic/distributed-lock)** — Redlock, fencing tokens, when locks are the right tool vs when optimistic concurrency wins.
+- **[Idempotent consumer](/topic/idempotent-consumer)** — the related discipline for retries in the matching pipeline.
+
+**What broke next**: a music festival filled the city with people trying to book. Abusive users took down the matching service.

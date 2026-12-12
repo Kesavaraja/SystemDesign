@@ -1,0 +1,36 @@
+---
+slug: ledger
+title: Ledger — from a saree shop in Pune to 4B transactions a year
+subtitle: One developer, one B2B payments platform, five years. Every consistency, idempotency, and audit wall mapped to the pattern that broke through it.
+hero: A B2B payments MVP that outgrew every stage of its own architecture — from a single Pune merchant to forty bank integrations and a clean SOC 2.
+product: Ledger (a B2B payments platform)
+duration: 5 years
+finalScale: 4B transactions/year · $12B TPV · 40 banks · SOC 2 Type II
+topicsUsed:
+  - idempotent-consumer
+  - saga-pattern
+  - event-sourcing
+  - materialized-views
+  - outbox-pattern
+  - consistency-models
+  - linearizability-vs-serializability
+  - pacelc-theorem
+  - change-data-capture
+  - write-ahead-log
+  - isolation-levels
+  - distributed-tracing
+  - observability-golden-signals
+  - circuit-breaker
+  - retry-patterns
+  - message-broker-comparison
+  - event-driven-architecture
+tags: [payments, fintech, compliance]
+---
+
+> "Ledger isn't real. The story is a composite of the patterns Stripe, Adyen, Razorpay, and every bank-adjacent fintech had to reach for — in the order the regulators, auditors, and missing-rupee bugs actually forced them. Each part is one pattern you can name afterward: the moment it was forced, what changed, what it cost."
+
+Aditi started Ledger on a Saturday in a Pune co-working space because a saree-shop owner she knew — Mrs. Banerjee — had lost a payment to a different provider and had spent eleven days trying to get it back. Aditi figured she could write a better accounting layer than the one that lost the rupee.
+
+Five years later, Ledger processes 4 billion transactions a year, integrates with forty banks across two continents, and has passed a SOC 2 Type II audit with zero material findings.
+
+Every pattern on this site showed up in a specific moment. A merchant called about ₹18,400 that had vanished and arrived twice. A bank demanded five years of history by Thursday. A deposit crossed the Arabian Sea and the business had to decide whether 180ms was worth being open in Dubai. Each part below is one of those moments: the problem that forced the pattern, and the pattern that absorbed it. Read in order for the full arc, or jump to a part that matches something you're facing now.

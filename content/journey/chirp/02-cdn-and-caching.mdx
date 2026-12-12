@@ -1,0 +1,68 @@
+---
+slug: cdn-and-caching
+journey: chirp
+part: 2
+title: How a CDN saved Chirp from its Hacker News moment
+chirpMoment: Week 4. Someone posts Chirp to HN. Traffic goes from 20 RPS to 400 RPS in ten minutes. Maya watches the CPU graph hit a wall.
+topic: cdn-architecture
+topics: [cdn-architecture, caching-strategies]
+---
+
+The message came in from Lin at 8:19 AM. *you're on HN*, with a link. Maya was eating a piece of toast over the sink. She stopped mid-bite.
+
+**8:19 AM.** The toast went cold on the counter. The HN front page, when the link loaded, said simply *Chirp — a reverse-chronological social app from a solo founder*. Two hundred and twelve points. Rising. Eighty-four comments. Maya scrolled. Someone had written *this is the thing Twitter should have been*. Someone else had written *this won't scale*. Someone else — the one that stuck in her throat — had posted a screenshot of a spinning favicon and the comment *site down?*
+
+She opened the VPS dashboard. The CPU graph was a straight horizontal line at one hundred percent. It had been there for six minutes.
+
+**8:25 AM.** She was on the studio floor, legs tucked under her, the dictionary back under the laptop. The three-box diagram on the whiteboard behind her now looked like a confession. Browser → Node → Postgres. One of each. Twenty requests per second had been her design budget. The HN graph in Cloudflare — wait, she didn't have Cloudflare yet — the graph in the VPS panel showed four hundred.
+
+A steady four hundred. Every ten seconds, a line in the Node log: `request timed out`. Postgres was fine. Node was fine. The *box* was not fine. All four hundred of them were trying to pull the React bundle, the hero image, the favicon, the webfont, and twelve separate requests to render a logged-out homepage that was the same for every one of them.
+
+She opened the Node process logs in one terminal and the browser developer tools in another and watched a single request for `logo.png` take 11.2 seconds. A fifteen-kilobyte file. The server was so backed up it could not even serve a static image faster than a fax machine.
+
+She said, out loud, to no one: *oh.*
+
+The thing to do was obvious. The thing to do was obvious in a way that made her feel briefly stupid, because it had been obvious when she was a junior engineer at her first job and it was obvious now, and the fact that her entire origin — bundle, images, fonts, landing page HTML — was being served from a single Node process in a single rented datacenter in Virginia was not an architecture, it was an oversight.
+
+**Lever 1.** She created a Cloudflare account while brushing her teeth, because she had already been standing for ten minutes and she was going to be standing for a while longer. Six minutes to verify the domain, update the nameservers, click *Proxy everything*. Cloudflare took over DNS, cached static assets at every PoP worldwide, and started serving the bundle, the hero image, and the webfont from wherever each HN reader lived.
+
+The origin traffic graph did a thing she would remember for a year: it fell. Not stepwise, not smoothly, but in a kind of defeated collapse, from four hundred to one-twenty to eighty in the course of three minutes. The HN readers were mostly reading, not posting. Reading now happened near them, at the edge of the network. Only writes, and the few people who had actually clicked *sign up*, still touched the box in Virginia.
+
+She exhaled, probably for the first time since 8:19.
+
+**9:12 AM.** The spike was holding, but the shape of it had changed. Origin requests were now dominated by two URLs: `/` (the landing page) and `/trending` (the "top chirps today" list). Both were, for a logged-out visitor, identical for every single one of them. Chirp was rendering the same HTML four hundred times a second and sending it to four hundred people who were seeing the same thing.
+
+She could cache those two URLs. For seconds. She didn't need minutes.
+
+**Lever 2.** She wrote eleven lines of nginx config in a tmp file and tested it locally first, because the one thing worse than a broken server was a broken server with an opaque cache in front of it. The config did one thing: cache a GET of `/` or `/trending` for thirty seconds, keyed on nothing — same page for everyone, since they were anonymous. If Node returned a 200, nginx held it. For the next thirty seconds, any logged-out visitor got the cached copy. One origin fetch per URL per thirty seconds, no matter how many visitors arrived.
+
+She rolled it out. Origin dropped again. The CPU graph came down the rest of the way, settling somewhere around twenty-five percent, where it should have been living all along. Users were signing up. The *Hmm.* spinner was gone. The site was fast.
+
+She sat on the floor with the laptop balanced on her knees and did the math because the math is the kind of thing that keeps you honest. Thirty seconds of staleness on a trending list meant that in the worst case, a visitor saw a post that was, at most, twenty-nine seconds stale. Which was fine. Which was better than fine. A trending list that is twenty-nine seconds behind is not a bug. It is a trending list.
+
+**11:30 AM.** The HN discussion had gotten longer and the comment that had bothered her the most had been buried under eighty newer ones. The traffic was still high but no longer frightening. Maya had made herself a coffee and had started a new document in her notes app, titled, with a certain amount of embarrassment, *things i now know about caching*.
+
+She wrote:
+
+The first thing to do in any scaling emergency is *not to hit the origin*. Static assets go to the CDN, where they live at the edge of the network, close to every reader. Pages that are the same for every logged-out visitor go to an edge cache or a reverse proxy, with a short TTL. Only the authenticated, personalized reads — the ones that depend on *who you are* — earn the right to touch your server.
+
+Chirp had not needed a bigger box this morning. Chirp had needed less traffic reaching the box.
+
+She looked at the whiteboard. She uncapped the marker and added two new shapes to the architecture. A ring to the left of `Browser`, labeled `CDN (edges)`. A thin rectangle between `CDN` and `Node`, labeled `nginx (30s cache)`. She drew the arrows. She stepped back. The diagram was now five boxes and four arrows, which felt, in a way she could not quite articulate, like a real architecture for the first time.
+
+**4:48 PM.** The HN surge tailed off into a long, slow descent. Chirp ended the day with one thousand and eighty-four new signups. Maya spent the evening reading through the comments she had been too scared to read in the morning, and found, to her mild astonishment, that most of them were kind.
+
+The last comment she read, before she closed the laptop, said, *this was down for me for about three minutes around 8:30, but it's fast as hell now*.
+
+She saved that comment to her notes app, in a document she titled *things that will not happen again*.
+
+**11:40 PM.** She lay in bed and could not sleep. Somewhere in the forty thousand people who had seen Chirp's landing page today, there would be a few who signed up and stayed. A few who followed a lot of people. A few who, in two or three months, would be opening their timeline and waiting, and waiting, and wondering why it took a full second to load.
+
+It was a problem for a future Maya. Tonight's Maya had earned sleep.
+
+## The topics that fixed this
+
+- **[CDN architecture](/topic/cdn-architecture)** — why edge PoPs beat scaling a single origin.
+- **[Caching strategies](/topic/caching-strategies)** — TTLs, invalidation, and the full stack of cache layers from CPU to browser.
+
+**What broke next**: SELECT queries that used to run in 2ms were taking 800ms for power users.

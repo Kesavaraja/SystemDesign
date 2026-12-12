@@ -1,0 +1,215 @@
+---
+slug: connection-pool
+title: Database Connection Pool
+level: LLD
+difficulty: Beginner
+tags: [databases, performance, resources]
+prerequisites: [thread-pool]
+summary: Reuse DB connections across requests instead of opening a new one each time. Simple to configure, subtle to size correctly. The wrong pool size either wastes resources or causes mysterious tail-latency spikes under load.
+nextLevel:
+  - littles-law
+  - backpressure
+---
+
+## Why pools exist
+
+Opening a TCP connection + authenticating to Postgres/MySQL: 5-50ms. Too slow to do per-request at 1000 QPS.
+
+Pool: keep N connections open; hand one to each request; return on completion.
+
+```
+Request → acquire() → [c1, c2, c3, c4]   ← pool of connections
+            │        └──────┬──────┘
+            │               ▼ c1 handed out, pool now has 3
+            │
+         use c1 for query
+            │
+          release() → pool now has 4 again
+```
+
+Reduces per-request latency to microseconds (just hand off an existing connection).
+
+## Pool sizing — the universally wrong setting
+
+Everyone defaults to 100 or 200 pool size. Usually wrong. The right number comes from Little's Law.
+
+**L = λ × W** where:
+- L = pool size needed (connections in use at steady state)
+- λ = requests per second needing a connection
+- W = time each request holds the connection
+
+Example: 1000 req/sec, each holds connection for 10ms:
+- L = 1000 × 0.01 = 10 connections.
+
+Ten. Not 100. Not 200.
+
+Database engineers (notably Brendan Gregg, the HikariCP team) consistently find that **pool sizes are usually 10-50 connections per app instance**, not hundreds. Bigger pools create more contention and more per-connection overhead on the DB side.
+
+See [Little's Law](/topic/littles-law) for the full math.
+
+## Why big pools hurt
+
+- **DB-side contention**: more connections = more locks, more memory per connection (Postgres ~10MB/conn), more context switching on the DB.
+- **Connection storms** on DB restart: 10,000 app connections trying to reconnect simultaneously can bring down the DB.
+- **Masking the real problem**: a pool of 500 hides that your queries are slow. Shrink to 20; slow queries now show up as "pool exhausted" errors — now you fix the queries.
+
+The famous HikariCP docs: "A small pool (configured by Little's Law) will outperform a large pool for essentially all workloads."
+
+## Pool implementation
+
+```ts
+class ConnectionPool {
+  private available: Connection[] = []
+  private inUse = new Set<Connection>()
+  private readonly min: number
+  private readonly max: number
+  private waiters: Array<(c: Connection) => void> = []
+
+  constructor(config: {min: number; max: number}) {
+    this.min = config.min
+    this.max = config.max
+    for (let i = 0; i < this.min; i++) {
+      this.available.push(this.createConnection())
+    }
+  }
+
+  async acquire(timeoutMs = 5000): Promise<Connection> {
+    // existing connection available?
+    const c = this.available.pop()
+    if (c) {
+      this.inUse.add(c)
+      return c
+    }
+
+    // can we create more?
+    if (this.inUse.size < this.max) {
+      const newC = await this.createConnection()
+      this.inUse.add(newC)
+      return newC
+    }
+
+    // all maxed out; wait
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const i = this.waiters.indexOf(resolve)
+        if (i >= 0) this.waiters.splice(i, 1)
+        reject(new Error('pool acquire timeout'))
+      }, timeoutMs)
+      this.waiters.push((conn) => {
+        clearTimeout(timer)
+        resolve(conn)
+      })
+    })
+  }
+
+  release(conn: Connection): void {
+    this.inUse.delete(conn)
+    const waiter = this.waiters.shift()
+    if (waiter) {
+      this.inUse.add(conn)
+      waiter(conn)
+    } else {
+      this.available.push(conn)
+    }
+  }
+}
+```
+
+Key operations:
+- `acquire()` returns an existing connection or waits.
+- `release()` hands to a waiter or returns to pool.
+- `timeout` on acquire — don't let callers hang forever.
+
+Every connection pool library (HikariCP in Java, pgBouncer, node-postgres `Pool`, Rust's `deadpool`) has this shape.
+
+## Health checks
+
+Connections die:
+- Database restarted.
+- Network blip.
+- DB-side idle timeout.
+- Firewall killed idle TCP.
+
+Pool must detect and discard dead connections:
+
+- **On acquire**: ping (`SELECT 1`) before handing out. Adds latency to every request. Too paranoid.
+- **Periodically**: background thread pings idle connections every N seconds. Catches most deaths.
+- **On error**: if a query fails with "connection closed," discard the connection; next call creates a fresh one.
+
+Combination of periodic + on-error is the usual production config.
+
+## Connection lifecycle
+
+- **Max age**: discard connections older than N minutes. Prevents "we've held this connection for 48 hours and now it's doing something weird." Rotation hygiene.
+- **Max uses**: discard after N queries. Similar reason.
+- **Idle timeout**: shrink the pool when connections sit idle. Saves DB-side resources.
+- **Min pool**: never go below N connections (avoid cold-start on next spike).
+
+Production setting: min=5, max=20, idle_timeout=60s, max_age=30min.
+
+## Pool-per-service vs shared pool
+
+- **Each app instance has its own pool**: simple, no cross-instance coordination. Scales horizontally. Standard.
+- **Shared pool via a proxy** (pgBouncer, ProxySQL, RDS Proxy): fewer total DB connections across all instances. The proxy becomes a bottleneck + single point of failure.
+
+Rule of thumb: direct pooling for small deployments; add a proxy pooler when you have hundreds of app instances overwhelming the DB.
+
+## The connection-pool exhaustion story
+
+Classic incident:
+- 100 app instances, pool size 50 each = 5000 potential DB connections.
+- DB max is 500 connections.
+- Normal traffic: each instance uses 3-5 connections. Fine.
+- Load spike or slow query: pool fills. Threads queue.
+- App servers have unlimited HTTP request queue. Requests pile up.
+- DB saturated. Queries slow. Pool fills more. Positive feedback loop.
+- Death spiral; outage until load drops.
+
+Mitigations:
+- **Small pools**: force the backpressure visible early.
+- **Acquire timeout**: fail fast rather than queue forever.
+- **Circuit breaker** around DB calls.
+- **Explicit queue size limit** on acquire.
+
+## Transactions and pools
+
+A transaction holds a connection for its entire duration. Long transactions = pool depletion.
+
+Rules:
+- **Short transactions**. Everything you can do outside the transaction, do so.
+- **Never do slow I/O inside a transaction** (external HTTP calls, user-facing waits).
+- **Transaction timeout**. 30 seconds hard cap or similar. Kills runaway transactions before they drain the pool.
+
+The hardest-to-debug pool exhaustion is when something leaks transactions — a bug that forgets to commit or rollback. The connection stays "in use" forever. Monitor pool metrics (active, idle, waiting) and alert on unexpected growth.
+
+## Pool-per-shard
+
+With sharded databases, you need N pools (one per shard). Total connections = pools × size. Grow fast.
+
+- **Dedicated pools**: one pool per shard. Simple accounting.
+- **Multiplexed pools**: one pool, each connection can route to any shard (requires a smart proxy).
+
+Dedicated is the usual choice.
+
+<ProsCons
+  pros={[
+    "Amortizes TCP + auth cost across many requests — 1000× speedup vs connect-per-request.",
+    "Caps DB-side connection count; prevents DB overload.",
+    "Natural backpressure when sized correctly.",
+    "Every DB client library ships one; adoption is free.",
+  ]}
+  cons={[
+    "Wrong size causes mysterious performance problems; default (100) is usually too big.",
+    "Pool exhaustion is a classic production incident shape.",
+    "Health checks add complexity; stale connections cause intermittent errors.",
+    "Long transactions deplete the pool; discipline required.",
+  ]}
+  realWorld="HikariCP (Java) is the gold standard — its docs are a mini-education in why small pools win. pgBouncer sits in front of Postgres for enterprise Postgres deployments where thousands of app instances need to share a few hundred DB connections. AWS RDS Proxy is the managed equivalent, important for Lambda functions that would otherwise exhaust DB connections. Node's `pg` library and Python's `psycopg2.pool` are the common language-native pools. Every connection-pool incident at scale has been written up somewhere — it's the second-most-common DB-related outage after slow queries."
+/>
+
+## Interview pitfalls
+
+- Defaulting to 'pool size 100.' Prove it with Little's Law.
+- Ignoring pool exhaustion mode. What happens when the pool fills? Timeout? Queue forever?
+- Not addressing health checks. Stale connections cause intermittent failures that are hard to diagnose.
+- No max-age / max-uses. Long-held connections accumulate server-side state and degrade.

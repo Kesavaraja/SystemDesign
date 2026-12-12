@@ -1,0 +1,115 @@
+---
+slug: design-dropbox
+title: Design Dropbox
+prompt: Design a file-sync service. Users install a desktop app that keeps a local folder in sync with cloud storage and with their other devices. 700M users, average 50 GB stored per user, median 3 devices per user, must handle intermittent connectivity.
+summary: Chunking, deduplication, delta sync, metadata vs blob separation, and the hard problem of three-device conflicting edits.
+references:
+  - sharding-strategies
+  - change-data-capture
+  - idempotent-consumer
+  - sync-vs-async-communication
+rubric:
+  - Separated metadata (small, high-QPS) from blobs (large, low-QPS).
+  - Chunked files and deduplicated at chunk level.
+  - Did delta sync — only changed chunks transfer.
+  - Handled conflicts with last-writer-wins + explicit conflict copies.
+  - Mentioned a notification service for push updates (not polling).
+  - Addressed the mobile offline + queued-edits case.
+---
+
+## Numbers first
+
+- 700M users × 50 GB = **35 EB** stored. With dedup (~30% hit rate across users), physical ~25 EB.
+- Metadata: ~10 ops/user/day × 700M = **~80k metadata writes/sec**.
+- Blob uploads: ~100 MB/user/day × 700M = **~800 Gbps** peak ingress.
+- Sync notifications: 700M clients, median 1 push/user/hour = **~200k pushes/sec**.
+
+Metadata is high-QPS and small. Blobs are low-QPS and enormous. Design them separately.
+
+## Chunking
+
+Files are split into fixed-size chunks (usually 4 MB).
+
+- **Content-addressed storage**: each chunk's key is its SHA-256. Identical content across users = same key = one physical copy.
+- **Dedup across users** is a huge storage win — software installers, popular PDFs, movies all collapse.
+- **Delta sync**: changing one byte in a file only rewrites the containing chunk (one chunk, ~4 MB upload) instead of the whole file.
+
+```
+file.pdf (12 MB) → chunk_A (4 MB, sha256=abc...) 
+                → chunk_B (4 MB, sha256=def...)
+                → chunk_C (4 MB, sha256=ghi...)
+
+metadata: file.pdf = [abc, def, ghi]
+```
+
+## Storage layers
+
+| Layer | Content | Scale strategy |
+|---|---|---|
+| **Metadata DB** | file → chunk list, permissions, timestamps | Sharded by user_id, Postgres or similar |
+| **Chunk blob store** | immutable 4 MB blobs | S3-shape object store, content-addressed |
+| **Chunk reference count** | how many files point to each chunk | KV store, needed for GC |
+| **Notification service** | 'your files changed, pull' | WebSocket or XMPP, sharded by user_id |
+
+## Upload flow
+
+```
+Client scans local folder → computes hashes of changed chunks
+                                      │
+                                      ▼
+                      POST /chunks/exists?hashes=[...]
+                                      │
+                        (server replies: 2 of 5 already exist)
+                                      │
+                                      ▼
+                       Upload only the 3 new chunks
+                                      │
+                                      ▼
+                     PATCH /files/foo → [abc, def, ghi, jkl, mno]
+```
+
+The "which chunks already exist" probe is crucial — saves bandwidth, especially for common files (dedup).
+
+## Sync protocol
+
+The classic design:
+
+1. Client maintains a **cursor** — the latest change it has seen.
+2. Server has a per-user **change log** (append-only, monotonic).
+3. On change, server pushes `(user_id, new_cursor)` notification. Client fetches changes since its cursor.
+4. Changes are small metadata deltas: "file X is now at version Y with chunks [...]".
+5. Client fetches any new chunks it doesn't have locally.
+
+Pushes come via WebSocket. Fallback long-poll for networks that block WS.
+
+## Conflict resolution
+
+Two users on two devices edit the same file offline. Both reconnect.
+
+Options:
+- **Last-writer-wins by timestamp.** Loses data.
+- **Conflict copy.** Keep both: `file.pdf` and `file (conflicted copy from phone).pdf`. The user resolves. Dropbox's choice. Not elegant, but never loses data.
+- **CRDT merge.** Works for text (Figma, Notion). Doesn't work for binary files.
+
+**Vector clocks** or **version vectors** per file help detect concurrent edits (vs linear ones) — essential input for the conflict decision.
+
+## Mobile offline
+
+Phones are often offline. Design:
+- **Queue** of pending edits in app-local storage (SQLite).
+- **Idempotency key** per queued operation; retry forever on reconnect.
+- **Selective sync** — only the files the user flagged for offline, since a phone can't hold the whole 50 GB tree.
+
+## What I'd flag as risks
+
+- **Metadata hot users.** A user with 10M files causes a hot shard. Shard by user_id but with vnodes; whales get their own.
+- **Chunk GC.** When the last file referencing a chunk is deleted, the chunk can be freed. Reference counting is a distributed problem — easy to under-count (leak storage) or over-count (delete live data). Usually reference-counted with occasional full scans.
+- **Content filtering.** Dropbox's CSAM detection. Hashes compared against known databases at upload — must be fast, must not block normal uploads.
+- **Rename vs delete-and-create.** A move of a 10 GB folder should be a metadata-only op. Many sync clients get this wrong and re-upload.
+
+## Interview pitfalls
+
+- Treating a file as atomic. Chunks + dedup is the whole game.
+- Full-file re-upload on any change. One-byte edit = one chunk, not one file.
+- Polling for changes. Push notification + cursor is the pattern.
+- No conflict story. Two devices will eventually clash; how it resolves is user-facing.

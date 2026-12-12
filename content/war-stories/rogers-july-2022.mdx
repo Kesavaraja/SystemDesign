@@ -1,0 +1,43 @@
+---
+slug: rogers-july-2022
+title: Rogers July 2022 — 19 hours, nationwide Canada
+date: 2022-07-08
+company: Rogers Communications
+impact: 19 hours of nationwide outage. 25% of Canadian internet down. Debit and payment networks degraded. 911 calls affected. The government opened a public inquiry.
+summary: A maintenance update to the core routing layer deleted a filter that normally kept broadcast storms contained. BGP recomputation flooded the network. Rollback failed because the management network ran over the same production backbone.
+preventedBy:
+  - sync-vs-async-communication
+  - load-balancing
+tags: [networking, maintenance, rollback-failure, management-plane]
+---
+
+## What happened
+
+Rogers ran a core IP network supporting their internet, wireless, and cable-TV services. A seven-stage network upgrade was underway. Stage 6 removed a filter policy on the core routers.
+
+Without the filter, every core router began advertising full routing tables to every neighbor. Within seconds, the routing databases exceeded available memory. Routers failed. The network collapsed.
+
+The next move would have been to roll back. But the management plane — the network engineers used to push config to the routers — ran over the same production backbone. With the backbone down, the engineers couldn't reach their own routers to roll back.
+
+Teams drove to datacenters with console cables. 19 hours later, service was restored.
+
+## Why it broke
+
+1. **A single filter was load-bearing** without that being obvious. Its absence allowed a BGP table size that no router could handle.
+2. **No per-router rollout.** The filter change applied to all core routers in one maintenance window.
+3. **Management ran in-band.** The control path and the data path shared infrastructure.
+4. **No circuit breaker on BGP route counts.** Routers accepted route advertisements until they ran out of memory, rather than refusing announcements above a sane threshold.
+
+## What would have prevented it
+
+- **Out-of-band management.** The lifeline you use to recover from a network failure must not depend on the network that failed. Separate circuits, separate providers, separate physical paths.
+- **Progressive rollout.** Phases 1 through 5 were applied progressively. Phase 6 was not. The hardest-to-roll-back step got the weakest protection.
+- **Route-count limits** per BGP session. "If my neighbor tries to send me 100× its normal table, drop the session."
+- **Pre-change simulation.** Model the network state resulting from the change in a staging environment. Verify no router runs out of memory.
+
+## The interview lesson
+
+Two patterns worth internalizing from this one:
+
+1. **The management plane must be independent of the data plane.** For any system where you might need to recover remotely — networking gear, Kubernetes clusters, database clusters — build a path in that doesn't touch the thing you're recovering. "Out of band" is not a nice-to-have; it is the thing.
+2. **A rollback plan must be tested against the failure it's meant to address.** A rollback that depends on the failed component is not a rollback. "If X fails we'll revert" needs to be followed by "and here's the independent channel through which the revert reaches X."

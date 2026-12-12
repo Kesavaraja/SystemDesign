@@ -1,0 +1,104 @@
+---
+slug: isolation-levels
+title: Isolation Levels
+level: SD
+difficulty: Intermediate
+tags: [transactions, consistency, anomalies]
+prerequisites: [cap-theorem]
+summary: Four standard levels, each letting through different anomalies. The gap between what the standard says and what databases actually do is where interview points are won and lost.
+nextLevel:
+  - consistency-models
+  - quorum-math
+---
+
+## The four standard levels
+
+Defined by the SQL-92 standard in terms of which anomalies they permit:
+
+| Level | Dirty read | Non-repeatable read | Phantom read |
+|---|---|---|---|
+| **Read Uncommitted** | ✓ allowed | ✓ allowed | ✓ allowed |
+| **Read Committed** | ✗ | ✓ allowed | ✓ allowed |
+| **Repeatable Read** | ✗ | ✗ | ✓ allowed |
+| **Serializable** | ✗ | ✗ | ✗ |
+
+Each level permits fewer anomalies at the cost of more locking, more rollback, or more version storage.
+
+## The anomalies, explained once
+
+- **Dirty read.** T1 reads a value T2 wrote but hasn't committed. T2 rolls back → T1 saw a value that never existed.
+- **Non-repeatable read.** T1 reads a row. T2 commits an update. T1 re-reads the row, gets a different value. The row changed mid-transaction.
+- **Phantom read.** T1 runs `SELECT * WHERE age > 18`, gets 5 rows. T2 inserts a matching row and commits. T1 re-runs the query, gets 6 rows. The result set changed mid-transaction.
+- **Write skew** (not in the standard, matters in practice). T1 reads value X, T2 reads value X concurrently. Each decides what to write *based on X*. Both commit. The combined effect violates an invariant neither one checked for.
+- **Lost update.** T1 reads balance=100, computes 100+50=150. T2 reads balance=100, computes 100-20=80. Last writer wins, one update lost.
+
+## What databases actually do
+
+The standard is an abstraction. Real databases ship the levels as names but implement them differently.
+
+| DB | Default | What its "Repeatable Read" actually gives |
+|---|---|---|
+| **Postgres** | Read Committed | Snapshot isolation (stronger than standard RR) |
+| **MySQL InnoDB** | Repeatable Read | Snapshot isolation + gap locks → prevents phantoms |
+| **Oracle** | Read Committed | Only read-committed; no "repeatable read" |
+| **SQL Server** | Read Committed | Snapshot available via READ_COMMITTED_SNAPSHOT |
+| **Spanner** | Serializable (external) | TrueTime-based linearizable serializable |
+
+The practical implication: calling an isolation level by name does not tell you what anomalies it prevents. You need to know the engine.
+
+## Snapshot isolation — the one most systems actually give you
+
+Postgres, Oracle, MySQL (InnoDB) default to snapshot isolation (SI) in practice, even if the name is different.
+
+SI gives you:
+- **Repeatable reads** (transactions see a frozen snapshot of the DB).
+- **No dirty reads.**
+- **No phantom reads for most patterns.**
+- **Write skew** possible — the one weakness.
+
+SI is cheaper than true serializable because it doesn't need predicate locks or shared-row locks. Modern databases default to it because it covers 99% of applications.
+
+Serializable Snapshot Isolation (SSI) adds write-skew detection and aborts conflicting transactions. Postgres 9.1+ offers it as `SERIALIZABLE`.
+
+## Write skew — the anomaly to remember
+
+Classic example: two doctors on-call. The invariant: at least one must be on-call at all times.
+
+```sql
+-- T1: Dr. Alice checking out
+SELECT count(*) FROM oncall WHERE on_duty = true;  -- returns 2
+UPDATE oncall SET on_duty = false WHERE doctor = 'alice';
+COMMIT;
+
+-- T2: Dr. Bob checking out (concurrent)
+SELECT count(*) FROM oncall WHERE on_duty = true;  -- also returns 2
+UPDATE oncall SET on_duty = false WHERE doctor = 'bob';
+COMMIT;
+```
+
+Under snapshot isolation, both succeed. Zero doctors on duty. The invariant is violated and no row-level conflict caught it.
+
+Fix: upgrade to `SERIALIZABLE`, use `SELECT ... FOR UPDATE` on the rows, or enforce the invariant in application code with an advisory lock.
+
+<ProsCons
+  pros={[
+    "Standard vocabulary — every DB engineer knows the level names.",
+    "Snapshot isolation (what most defaults really are) covers most apps cheaply.",
+    "Per-transaction tuning — upgrade only the writes that need it.",
+    "Serializable Snapshot Isolation gives true serializability at modest cost.",
+  ]}
+  cons={[
+    "The SQL-92 standard definitions don't match what databases ship — a constant source of bugs.",
+    "Write skew is invisible until the invariant is violated in production.",
+    "Higher levels cost throughput — Serializable in a hot workload can be 2-5× slower.",
+    "Isolation is only within one database; cross-database transactions need separate coordination.",
+  ]}
+  realWorld="Postgres famously ships 'Read Committed' as default, but their 'Repeatable Read' is stronger than the standard (full snapshot isolation). Jepsen testing in 2014-2020 found many databases claiming Serializable were actually weaker — forcing vendors to fix implementations or rename levels. Stripe runs their payment ledger at Serializable Snapshot Isolation to catch write-skew bugs that would otherwise double-charge."
+/>
+
+## Interview pitfalls
+
+- Claiming a level is "the strongest." Each has specific anomalies — know which.
+- Ignoring write skew. It's not in the standard but it's the one that bites in practice.
+- Treating isolation and consistency as synonyms. Isolation is about concurrent transactions seeing each other's work; consistency is about replicas seeing the same thing.
+- Not asking "which engine?" Isolation level names are just marketing without the engine context.

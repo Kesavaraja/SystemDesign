@@ -1,0 +1,139 @@
+---
+slug: oauth-and-jwt
+title: OAuth 2.0 and JWT Authentication
+level: HLD
+difficulty: Beginner
+tags: [auth, security, tokens]
+prerequisites: [load-balancing]
+summary: Delegated authorization, stateless tokens, and revocation. Three mechanisms every microservices authentication story bolts together — and the subtle gaps where the whole thing leaks.
+nextLevel:
+  - feature-flags
+  - circuit-breaker
+---
+
+## OAuth 2.0 — delegated access, in one sentence
+
+> "User, let this third-party app access *your account* on another service, without giving the app your password."
+
+The classic flow:
+
+```
+User → Client app → "Log in with Google"
+                                │
+                                ▼
+                        Google authorize URL
+                                │  (user signs in, approves scopes)
+                                ▼
+                        Redirect back with ?code=abc
+                                │
+                                ▼
+                 Client app exchanges code for access_token
+                 (server-to-server, with client_secret)
+                                │
+                                ▼
+                 Client app calls Google API with access_token
+```
+
+Four actors: **resource owner** (user), **client** (your app), **authorization server** (Google), **resource server** (Google API). OAuth is the dance between them.
+
+## The grant types that matter
+
+| Grant | Use | Still recommended? |
+|---|---|---|
+| **Authorization Code + PKCE** | Web/mobile apps | ✅ The default |
+| **Client Credentials** | Service-to-service (no user) | ✅ |
+| **Refresh Token** | Long-lived sessions | ✅ |
+| **Implicit** | SPA (legacy) | ❌ Deprecated — use Auth Code + PKCE |
+| **Password Grant** | First-party apps (legacy) | ❌ Avoid |
+
+PKCE (Proof Key for Code Exchange) is a nonce-based defense against auth-code interception. Required for public clients (mobile, SPA).
+
+## Access tokens vs refresh tokens
+
+- **Access token** — short-lived (15 min to 1 hour), sent with every API call. Lost = low damage.
+- **Refresh token** — long-lived (days to months), kept server-side or in secure storage. Exchanged for a new access token when the old one expires.
+
+Access tokens are usually JWTs. Refresh tokens are usually opaque strings stored in the auth server's DB.
+
+## JWT — the stateless identity token
+
+A JWT is three base64url segments: `header.payload.signature`.
+
+```
+{
+  "alg": "RS256",     ← signature algorithm
+  "kid": "k2"         ← key id for rotation
+}
+.
+{
+  "sub": "user_42",   ← subject (user id)
+  "iss": "auth.example.com",
+  "aud": "api.example.com",
+  "exp": 1733525000,  ← expiry
+  "iat": 1733521400,  ← issued at
+  "scope": "read:profile write:posts"
+}
+.
+RS256(signature over header.payload)
+```
+
+Services verify the signature using the issuer's public key. No DB lookup required. That's the whole point.
+
+## Why JWT is tempting — and dangerous
+
+**Tempting**: no session store. Every microservice independently verifies tokens. No central bottleneck.
+
+**Dangerous**:
+- **Revocation is hard.** A JWT is valid until it expires. Compromised token = bad until expiry. Mitigations: short expiry (15 min) + refresh flow + optional revocation list.
+- **Algorithm confusion attacks.** `alg: none` or RS256 switched to HS256 using the public key as the secret. Verify the algorithm matches what you expect.
+- **Over-stuffed tokens.** Every scope, every claim in the payload → larger, slower. Keep them minimal.
+- **No central log.** With server-side sessions, you can log every validated request at the session store. With JWTs, each service logs independently — observability gets harder.
+
+## Where to put the token in requests
+
+- **Authorization header**: `Authorization: Bearer <token>`. Standard, works with CORS, protected from accidental logging.
+- **Cookie (HttpOnly + Secure + SameSite=Strict)**: safer in-browser (XSS can't read HttpOnly). Vulnerable to CSRF — mitigate with same-site + anti-CSRF tokens.
+
+Rule: web apps with cookies get HttpOnly cookie-stored tokens. Mobile apps and APIs use Authorization header.
+
+## Revocation strategies
+
+- **Short-lived tokens only.** 15-minute access + refresh token. Compromised access token = bad for 15 min. Most teams stop here.
+- **Revocation list (deny-list).** Each service checks a list of revoked token IDs on every call. Scales poorly.
+- **Issue-time check.** Every token includes `iat`. Revoke by invalidating all tokens issued before time T. Cheap, blunt.
+- **Opaque tokens + session store.** Fully stateful. One lookup per API call. Perfect revocation. Introduces a hot dependency.
+
+Most real systems use a hybrid: JWT for fast verification + a reference check against a session store for sensitive operations (payment, account changes).
+
+## Key rotation
+
+Private key leaks or scheduled rotation:
+- Issue a new key pair.
+- Start signing new tokens with the new key (new `kid`).
+- Keep verifying tokens signed by the old key for at least `expiry + buffer`.
+- Retire the old key.
+
+Publish public keys at a well-known JWKS endpoint (`/.well-known/jwks.json`). Services fetch and cache.
+
+<ProsCons
+  pros={[
+    "OAuth 2.0 is the standard for delegated access — every major SaaS supports it.",
+    "JWT enables stateless verification — each microservice checks tokens independently.",
+    "Short expiry + refresh flow bounds the damage of a leaked token.",
+    "Scopes give fine-grained authorization in one token.",
+  ]}
+  cons={[
+    "JWT revocation is genuinely hard — compromised tokens valid until expiry.",
+    "Algorithm confusion and 'alg: none' vulnerabilities have bitten many implementations.",
+    "OAuth adds latency on first auth — three round-trips minimum (redirect, code exchange, API call).",
+    "Over-privileged clients: many apps request every scope at onboarding, get full access forever.",
+  ]}
+  realWorld="Google, GitHub, Microsoft, Facebook all use OAuth 2.0 + OIDC as their standard. Auth0 and Okta are the dominant commercial implementations. The 2020 OAuth 'cat videos' attack showed how misconfigured redirect_uri validators let attackers steal tokens — a reminder that OAuth protocol correctness matters down to whitespace. Netflix's Zuul gateway validates JWTs on every request at the edge; internal microservices trust the header — stateless auth at scale."
+/>
+
+## Interview pitfalls
+
+- Confusing authentication and authorization. OAuth is authorization; OIDC (built on OAuth) is authentication.
+- Storing JWTs in localStorage. XSS steals them. HttpOnly cookies or secure in-memory storage.
+- Long-lived JWTs without a revocation story. One leaked token = one permanent threat.
+- Ignoring key rotation. The first incident response is 'rotate the key' and the system needs to tolerate it.

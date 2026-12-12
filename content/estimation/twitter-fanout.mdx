@@ -1,0 +1,27 @@
+---
+slug: twitter-fanout
+title: Twitter home-feed fan-out writes
+prompt: Twitter has 300M DAU. Average user follows 200 accounts and is followed by 200. Average user tweets 1 time per day. Fan-out on write — every tweet lands in each follower's materialized timeline. Estimate peak timeline writes per second.
+expectedRange: 2M-10M writes/sec peak
+category: throughput
+hints:
+  - Daily tweets × average follower count = daily timeline writes.
+  - Peak is roughly 2–3× average for social media.
+  - Don't forget the celebrity problem — but for average users, use the average fanout.
+---
+
+## Reference working
+
+- Daily tweets: 300M users × 1 = **300M tweets/day**
+- Timeline writes per tweet: 200 followers (average)
+- Daily timeline writes: 300M × 200 = **60B writes/day**
+- Average rate: 60B / 86,400 ≈ **~700k writes/sec**
+- Peak (2–3×): **~1.5M–2M writes/sec**
+
+With celebrities included (some accounts have 100M+ followers), the real number spikes to ~10M+ writes/sec at peak. Which is exactly why Twitter does fanout-on-write for regular users and fanout-on-read for celebrities.
+
+## What strong answers add
+
+- Call out that global average hides the long tail; the celebrity problem makes a naive fan-out impossible.
+- Note that most timeline writes are to Redis sorted sets, not to a durable DB.
+- Mention sharding by follower_id to distribute the write load.

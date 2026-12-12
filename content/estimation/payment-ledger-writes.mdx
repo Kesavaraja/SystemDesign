@@ -1,0 +1,38 @@
+---
+slug: payment-ledger-writes
+title: Payment ledger — write throughput and retention
+prompt: A global payment processor handles 5,000 transactions per second at peak. Each transaction produces 4 ledger entries (debit from source, credit to destination, fee debit, fee credit). Ledger entries must be retained 7 years for compliance. Each entry is ~500 bytes. Estimate peak ledger write QPS, storage after 7 years, and daily backup bandwidth if backups run in 2 hours nightly.
+expectedRange: Peak 20k QPS, storage 20-30 TB, backup bandwidth 3-10 Gbps
+category: throughput+storage+networking
+hints:
+  - 4 ledger entries per txn multiplies the write count.
+  - Storage is the integral of writes over 7 years.
+  - Backup bandwidth = daily_delta / backup_window_seconds.
+---
+
+## Reference working
+
+**Peak write QPS**
+
+- Txn peak: 5,000/sec
+- Ledger entries: 5,000 × 4 = **20,000 QPS**
+
+**Storage after 7 years**
+
+- Average QPS ≈ peak / 3 ≈ 6,700 QPS
+- Daily entries: 6,700 × 86,400 ≈ 580M/day
+- Daily bytes: 580M × 500 = **~290 GB/day**
+- 7 years: 290 GB × 365 × 7 ≈ **~740 TB raw**
+- With 3× replication: **~2.2 PB**
+
+**Backup bandwidth**
+
+- If we back up only the daily delta (not the whole DB): 290 GB in 2 hours = 290 GB / 7,200 s = **~40 MB/sec ≈ 320 Mbps**
+- If full snapshots: 2.2 PB in 2 hours = unrealistic → incremental is mandatory.
+
+## What strong answers add
+
+- Flag the hot-cold split: last 90 days on fast storage, older on object storage with cheaper tiering.
+- Compliance implies **immutable** storage — WORM semantics, legal holds. Not everything supports that.
+- Mention that financial data needs point-in-time recovery, not just daily backups. WAL shipping to object storage every few minutes.
+- Call out that the write path must be synchronous and durable (no async/outbox for ledger entries) — this is the CP case from CAP.

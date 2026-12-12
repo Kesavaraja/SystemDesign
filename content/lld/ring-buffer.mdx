@@ -1,0 +1,213 @@
+---
+slug: ring-buffer
+title: Ring Buffer and the LMAX Disruptor
+level: LLD
+difficulty: Intermediate
+tags: [concurrency, data-structures, performance]
+prerequisites: [thread-pool]
+summary: A fixed-size circular array with head/tail pointers. Constant memory, O(1) enqueue and dequeue, zero allocation. The core data structure in audio processing, network packet queues, kernel ringbufs, and LMAX's famous trading engine.
+nextLevel:
+  - backpressure
+  - thread-pool
+---
+
+## The structure
+
+Fixed-size array treated as circular. Two pointers:
+- **head** (write position) — where next item goes.
+- **tail** (read position) — where next item comes from.
+
+```
+        tail           head
+         │              │
+         ▼              ▼
+   [ _ , _ , 3 , 4 , 5 , _ , _ , _ ]
+     0   1   2   3   4   5   6   7
+                              
+   capacity = 8, size = 3 items
+```
+
+Writer increments head. Reader increments tail. Both wrap around modulo capacity.
+
+Empty: `head == tail`. Full: `(head + 1) % capacity == tail` (one slot sacrificed to distinguish from empty).
+
+## Basic implementation
+
+```ts
+class RingBuffer<T> {
+  private buffer: (T | undefined)[]
+  private head = 0
+  private tail = 0
+  readonly capacity: number
+
+  constructor(capacity: number) {
+    this.capacity = capacity
+    this.buffer = new Array(capacity)
+  }
+
+  push(item: T): boolean {
+    const next = (this.head + 1) % this.capacity
+    if (next === this.tail) return false   // full
+    this.buffer[this.head] = item
+    this.head = next
+    return true
+  }
+
+  shift(): T | undefined {
+    if (this.tail === this.head) return undefined   // empty
+    const item = this.buffer[this.tail]
+    this.buffer[this.tail] = undefined     // allow GC
+    this.tail = (this.tail + 1) % this.capacity
+    return item
+  }
+
+  size(): number {
+    return (this.head - this.tail + this.capacity) % this.capacity
+  }
+}
+```
+
+Single-threaded. O(1) everywhere. No allocations after initialization.
+
+## Why fixed capacity matters
+
+- **Memory predictable**: no allocation surprises.
+- **Cache-friendly**: entire buffer fits in L1/L2 for small buffers.
+- **Backpressure natural**: full buffer = producer must wait or drop.
+
+Unbounded queues are a memory bomb; ring buffers enforce backpressure by design.
+
+## Multi-threaded variants
+
+### Single producer, single consumer (SPSC)
+
+The simplest concurrent case. Producer owns head, consumer owns tail. No contention on different cache lines → lock-free with just memory barriers.
+
+Used in audio I/O, network drivers, kernel ring buffers.
+
+### Multi-producer, single consumer (MPSC)
+
+Producers coordinate on head; consumer owns tail. CAS loop on head.
+
+### Single producer, multi-consumer (SPMC)
+
+Rare; usually single consumer is preferred for ordering.
+
+### Multi-producer, multi-consumer (MPMC)
+
+Complex. CAS on both head and tail. LMAX Disruptor is the canonical production design.
+
+## False sharing
+
+Head and tail pointers on the same cache line = false sharing. Producer's write to `head` invalidates the consumer's cache line holding `tail`, even though they touch different variables.
+
+Fix: pad each pointer into its own cache line (64 bytes typically).
+
+```ts
+class PaddedLong {
+  padLeft = [0,0,0,0,0,0,0]  // 7 * 8 = 56 bytes
+  value = 0
+  padRight = [0,0,0,0,0,0,0]
+}
+```
+
+This single change can 2-5× throughput on multi-core.
+
+## The LMAX Disruptor
+
+LMAX built a trading engine processing 6M orders/sec on a single thread in 2011. The core was a ring buffer with innovations:
+
+- **Single writer per sequence**: producer coordinates via a sequencer; multiple writers batch claims.
+- **Multiple consumers** with dependency graphs: consumer B waits for consumer A (e.g., journaler waits for business-logic, replicator waits for both).
+- **No locks**: everything via atomic sequence numbers.
+- **Cache-line padding** aggressively applied.
+- **Mechanical sympathy**: designed around CPU cache behavior, not abstract queue APIs.
+
+Throughput benchmarks: ~25M ops/sec on commodity hardware, vs ~5M for `java.util.concurrent` queues.
+
+Open-sourced as the Disruptor library. Influenced many later high-performance systems.
+
+## Where ring buffers ship
+
+### Audio processing
+
+Audio callbacks must be real-time; allocation or locking in the callback = audio glitch. Ring buffers connect the audio thread to producer/consumer threads.
+
+### Network packet processing
+
+DPDK, XDP, Linux's io_uring — all use ring buffers to shuttle packets between kernel and userspace with zero copying.
+
+### Kernel ringbuf
+
+Linux's perf and tracing subsystems use ring buffers for lock-free event submission from kernel to userspace.
+
+### Message brokers
+
+Kafka's producer and consumer clients use ring buffers internally for batching. Aeron (high-perf messaging, LMAX again) uses ring buffers end-to-end.
+
+### Logging
+
+High-performance logging libraries (Log4j2 Async, Zap in Go) use ring buffers to decouple the hot-path log call from the slow disk write.
+
+### WebAssembly / JS AudioWorklets
+
+Communicating between audio processing and main threads — ring buffers are the recommended pattern.
+
+## Variants
+
+### Overwriting ring buffer
+
+When full, overwrite oldest. Good for "latest matters" (metrics, dashboards).
+
+```
+if (next === this.tail) {
+  this.tail = (this.tail + 1) % this.capacity   // advance tail, drop oldest
+}
+this.buffer[this.head] = item
+this.head = next
+```
+
+### Bounded ring buffer with blocking
+
+Full = producer blocks until space. Uses condition variables / semaphores. Natural backpressure.
+
+### Growable ring buffer
+
+Resizes if full. Loses the "constant memory" guarantee but adds flexibility. Rare — usually a sign you should use a different structure.
+
+## Common failure modes
+
+- **Off-by-one on full/empty**: classic bug. The `(head+1) % capacity == tail` convention sacrifices one slot for an unambiguous full signal.
+- **Overflow on counter**: incrementing `head` and `tail` modulo capacity works for a fixed-size buffer, but using raw counters that grow forever can overflow. Sequence-number schemes (Disruptor) use 64-bit counters that effectively never wrap.
+- **Memory ordering bugs**: on weak memory models (ARM, POWER), the producer's writes to the buffer slot and to `head` must appear in order. Memory barriers required.
+- **GC pressure in GC'd languages**: leaving stale references in slots after read prevents object GC. Set to `null` on dequeue.
+
+## When ring buffers aren't the answer
+
+- **Variable-size items**: ring buffers assume fixed-size slots. Variable items need indirection (pointers) + separate allocation.
+- **Priority-based ordering**: ring buffers are FIFO. Priority queues are different structures.
+- **Consumer parallelism with ordering**: multiple consumers each pulling from the same ring buffer lose ordering. Use per-consumer buffers or Disruptor-style dependency graphs.
+- **Infrequent, unbounded data**: a plain list is simpler.
+
+<ProsCons
+  pros={[
+    "O(1) everything, constant memory — predictable performance.",
+    "Zero allocation after init; GC-friendly.",
+    "Cache-friendly access pattern.",
+    "Natural backpressure via fixed capacity.",
+  ]}
+  cons={[
+    "Fixed capacity is a decision at init time — mis-sized = drops or stalls.",
+    "Multi-threaded variants require careful memory ordering; easy to get subtly wrong.",
+    "False sharing between head/tail requires explicit padding on multi-core.",
+    "FIFO-only; no priority or random access.",
+  ]}
+  realWorld="LMAX's Disruptor (2011) powered a trading exchange at 6M orders/sec on one thread. Linux's io_uring, XDP, and perf subsystems use ring buffers for kernel↔userspace communication without copies. Chromium's audio pipeline uses ring buffers to connect threads with strict real-time constraints. Aeron (Real Logic / LMAX) is the modern high-performance messaging framework built entirely around ring buffers. Kafka's client libraries use ring buffer batching to achieve millions of messages/sec."
+/>
+
+## Interview pitfalls
+
+- Off-by-one on the full/empty distinction. Explicit scheme is required.
+- Ignoring memory ordering in multi-threaded discussion. Just 'use atomics' doesn't answer it.
+- Missing false sharing. Producer+consumer on adjacent fields = cache ping-pong.
+- Over-reaching for Disruptor. For most apps, a BlockingQueue is fine; Disruptor is for 10M+ ops/sec.

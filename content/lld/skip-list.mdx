@@ -1,0 +1,170 @@
+---
+slug: skip-list
+title: Skip List
+level: LLD
+difficulty: Intermediate
+tags: [data-structures, probabilistic, sorted]
+prerequisites: [caching-strategies]
+summary: A linked list with express lanes. Probabilistic O(log N) ordered operations without the rotations of a balanced tree. The structure Redis sorted sets and LevelDB memtables both chose.
+nextLevel:
+  - lsm-tree
+  - b-tree
+---
+
+## The problem it solves
+
+Need a sorted data structure that supports:
+- O(log N) search.
+- O(log N) insert / delete.
+- O(N) ordered traversal.
+- Easier to implement than red-black tree / AVL tree.
+
+Balanced BSTs give you all this but demand careful rotation code. Skip lists give you the same guarantees probabilistically with a much simpler implementation.
+
+## The structure
+
+Build a sorted linked list. Add express lanes above it — each level has a random subset of the level below.
+
+```
+Level 3: head ─────────────────────────► 60 ─────────────► NULL
+Level 2: head ─────────► 20 ──────────► 60 ──► 80 ──────► NULL
+Level 1: head ─► 10 ──► 20 ──► 40 ─► 60 ──► 80 ──► 95 ─► NULL
+Level 0: head ─► 10 ─► 20 ─► 30 ─► 40 ─► 60 ─► 70 ─► 80 ─► 95 ─► NULL
+```
+
+- Level 0: all elements.
+- Level 1: ~half the elements.
+- Level 2: ~quarter.
+- Level N: ~1/2^N.
+
+Search starts at the top-left, descends when the next pointer is too big, advances when it fits.
+
+## Insertion
+
+```
+1. Decide the new node's height: flip coins until tails.
+   - Heads → level up.
+   - Resulting distribution: P(height ≥ k) = 2^-k.
+2. Walk the list to find the insertion point, remembering 
+   predecessors at each level.
+3. Link the new node at each of its levels.
+```
+
+```ts
+class SkipList<T> {
+  private head: Node<T>
+  private maxLevel = 16
+  
+  insert(key: T): void {
+    const update: Node<T>[] = new Array(this.maxLevel)
+    let x = this.head
+    for (let i = this.maxLevel - 1; i >= 0; i--) {
+      while (x.next[i] && x.next[i].key < key) x = x.next[i]
+      update[i] = x
+    }
+    const level = this.randomLevel()
+    const newNode = new Node(key, level)
+    for (let i = 0; i < level; i++) {
+      newNode.next[i] = update[i].next[i]
+      update[i].next[i] = newNode
+    }
+  }
+  
+  private randomLevel(): number {
+    let lvl = 1
+    while (Math.random() < 0.5 && lvl < this.maxLevel) lvl++
+    return lvl
+  }
+}
+```
+
+No rotations. No balance-check. Just random choices that produce O(log N) behavior with high probability.
+
+## Search
+
+```ts
+find(key: T): Node<T> | null {
+  let x = this.head
+  for (let i = this.maxLevel - 1; i >= 0; i--) {
+    while (x.next[i] && x.next[i].key < key) x = x.next[i]
+  }
+  // x is now immediately before the target position
+  const candidate = x.next[0]
+  return candidate && candidate.key === key ? candidate : null
+}
+```
+
+Average path length: ~log2(N). Each level skips half the remaining elements on average.
+
+## Delete
+
+Similar to insert — walk, remember predecessors, re-link around the deleted node at each level it participates in.
+
+## Why skip lists over trees
+
+| | Skip list | Red-black tree |
+|---|---|---|
+| Complexity | Probabilistic O(log N) | Guaranteed O(log N) |
+| Implementation | Simple (no rotations) | Complex |
+| Range scan | O(K + log N) — walk level 0 | O(K + log N) — in-order traversal |
+| Lock-free versions | Easier | Harder |
+| Cache locality | Worse (pointer chase) | Better (compact) |
+| Memory overhead | ~2× (multi-level pointers) | ~2× (color, parent) |
+
+**Choose skip list when** implementation simplicity matters and probabilistic guarantees suffice.
+**Choose tree when** cache locality matters or you need worst-case guarantees.
+
+## Concurrency
+
+Skip lists lend themselves to lock-free variants:
+
+- **Lock-free skip list** (Herlihy, Shavit): CAS-based, correct under concurrent inserts and deletes.
+- **Java's `ConcurrentSkipListMap`**: battle-tested lock-free skip list.
+- Trees typically need lock-coupling (latch per node) or copy-on-write for concurrency.
+
+For a high-concurrency in-memory sorted structure, skip lists often win on throughput.
+
+## Where skip lists ship in production
+
+- **Redis**: sorted sets (`ZADD`, `ZRANGE`) use a skip list for ordered access + a hash map for O(1) lookup by key. The combination is key to Redis's performance.
+- **LevelDB and RocksDB**: memtable is a skip list — lock-free concurrent inserts from many writer threads.
+- **Apache Cassandra**: memtables use a `ConcurrentSkipListMap`.
+- **Java's `ConcurrentSkipListMap` / `ConcurrentSkipListSet`**: standard library.
+
+Anywhere you see "in-memory sorted structure with high concurrent writes," skip lists are the quiet default.
+
+## Tuning parameters
+
+- **Promotion probability** `p`: usually 1/2. Lower `p` → fewer levels, slower search, less memory. Higher → more levels, faster search, more memory.
+- **Max level** `maxLevel`: cap on height. For N elements, `log_1/p(N)` is the expected max. For 1M at p=1/2: ~20 levels is plenty.
+- **Backing memory**: each node has a dynamic array of `next` pointers up to its level. Space per node: ~1/(1-p) * pointer_size on average. For p=1/2: 2 pointers avg.
+
+## Common bugs
+
+- **Random level generation**: using `Math.random()` with the wrong distribution gives bad performance. Need geometric distribution.
+- **Max level bugs**: forgetting to cap at `maxLevel` → excess memory on unlucky runs.
+- **Predecessor tracking**: on insert, must remember a predecessor *at each level*, not just the leaf. Easy to forget.
+- **Delete without updating all levels**: node referenced at level 3 and level 0; forget one, you have a dangling pointer.
+
+<ProsCons
+  pros={[
+    "Probabilistic O(log N) with no rebalancing code — much simpler than RB-trees.",
+    "Lock-free concurrent implementations exist and work well under high write rates.",
+    "Range scans are natural — walk level 0 forward.",
+    "Standard library support in Java, C++ (via boost), Go (via third-party libs).",
+  ]}
+  cons={[
+    "Worst case is O(N) if the random choices happen to be pathological — probability is tiny but not zero.",
+    "Cache locality is worse than trees; each level skip is a pointer indirection.",
+    "Memory overhead ~2× element count for the multi-level pointers.",
+    "Debugging is harder — nondeterministic behavior per run.",
+  ]}
+  realWorld="Redis's sorted sets are the most-run skip list in production. LevelDB and RocksDB memtables use skip lists for concurrent insert throughput. Java's `ConcurrentSkipListMap` is the standard sorted map for concurrent access. The 1990 Pugh paper introducing skip lists remains one of the clearest data-structure papers ever written."
+/>
+
+## Interview pitfalls
+
+- Reaching for AVL or red-black trees by reflex. Skip list is simpler and often better for the use case.
+- Not knowing the probabilistic O(log N) guarantee. 'It's probably fast' is the honest answer.
+- Confusing with B-trees. Skip lists are in-memory; B-trees are disk-oriented. Different problems.
+- Thinking skip lists are academic. Redis and RocksDB use them daily at massive scale.

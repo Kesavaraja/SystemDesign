@@ -1,0 +1,185 @@
+---
+slug: multi-tenancy
+title: Multi-Tenancy Patterns
+level: HLD
+difficulty: Intermediate
+tags: [saas, isolation, databases]
+prerequisites: [sharding-strategies]
+summary: One codebase, N customers. Decide early how tenants share infrastructure — pooled (cheap, risky), silo (safe, expensive), or hybrid. The choice dictates how you scale, bill, and comply for the life of the product.
+nextLevel:
+  - sharding-strategies
+  - secondary-indexes
+---
+
+## The three models
+
+### 1. Pooled (shared everything)
+
+One database, one schema, one set of application servers. Rows tagged with `tenant_id`.
+
+```
+users table:
+┌────┬───────────┬──────────┐
+│ id │ tenant_id │ email    │
+├────┼───────────┼──────────┤
+│ 1  │ acme      │ a@a.com  │
+│ 2  │ acme      │ b@a.com  │
+│ 3  │ globex    │ c@c.com  │
+└────┴───────────┴──────────┘
+
+Every query:   WHERE tenant_id = :current_tenant AND ...
+```
+
+- **Pros**: cheapest. One schema to migrate. One DB to run. Trivial to onboard a new tenant.
+- **Cons**: no physical isolation. One tenant's heavy query affects everyone. Compliance (HIPAA, data residency) is harder. A query missing the tenant_id filter = data breach.
+
+### 2. Silo (dedicated everything)
+
+Each tenant gets their own database, their own app instance (or at least their own containers).
+
+- **Pros**: hard isolation. Noisy neighbors impossible. Compliance easier. Per-tenant backups and restore. Custom per-tenant versions possible.
+- **Cons**: 100 tenants = 100 databases to manage, back up, migrate. Operational cost grows linearly. Onboarding is slow.
+
+### 3. Pooled with sharding (bridge)
+
+Pooled, but shards. Small tenants share shards; big tenants get their own.
+
+```
+Shard 1: {acme, globex, 50 small tenants}
+Shard 2: {initech, 30 other small tenants}
+Shard 3: {big-customer-only}   ← VIP enterprise tenant
+```
+
+- **Pros**: scales further than pure pooled. Enterprise tenants get isolation.
+- **Cons**: operational complexity (per-shard migrations, tenant placement logic). Rebalancing mid-game is painful.
+
+Most SaaS products start pooled, graduate to bridged as the top customers demand isolation.
+
+## Database options
+
+### Pool model variants
+
+- **Row-level tenant_id**: a column on every table.
+  - Lightweight. Every query must filter. Use ORMs with automatic tenant filter injection.
+- **Schema per tenant** (Postgres):
+  - `CREATE SCHEMA acme; CREATE SCHEMA globex;` with identical tables inside each.
+  - Better isolation than row-level; query without tenant filter still only hits that schema.
+  - Max ~5000-10000 schemas per cluster; migrations become slow (one DDL per schema).
+- **Database per tenant on shared cluster**: physical separation; one Postgres cluster hosts many DBs.
+  - Isolation is good. Connection pooling becomes complex (one pool per DB × many DBs).
+
+### Silo model variants
+
+- **One DB per tenant on dedicated infra**: full isolation; highest cost.
+- **One K8s namespace per tenant**: app isolation even if DB is shared.
+
+Real systems mix: pool at the app layer, silo at the DB layer for compliance tenants.
+
+## Row-level security (RLS)
+
+Postgres has built-in RLS — queries automatically filtered by a session variable:
+
+```sql
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation ON users
+  USING (tenant_id = current_setting('app.current_tenant')::int);
+```
+
+Now `SELECT * FROM users` only returns the current tenant's rows. Protects against a developer forgetting the WHERE clause.
+
+- **Pros**: defense in depth. Even a bug can't leak cross-tenant.
+- **Cons**: performance cost on complex queries. Can confuse debugging ("why did my query return nothing?"). Index design matters more.
+
+Most mature pooled multi-tenant apps use RLS.
+
+## The noisy neighbor problem
+
+Pooled tenants share resources. One tenant's bad query (missing index, full table scan) degrades everyone.
+
+Mitigations:
+- **Per-tenant rate limits** at the API gateway.
+- **Query budgets** per tenant (CPU time, row count).
+- **Workload isolation** — long-running queries go to a separate replica.
+- **Separation of free vs paid**: free tier on a different shard; paid customers unaffected.
+- **Quotas on resource-intensive features** (exports, reports, bulk operations).
+
+Noisy neighbor incidents are the #1 production pain in pooled SaaS.
+
+## Tenant identification
+
+Where does `tenant_id` come from on every request?
+
+- **Subdomain**: `acme.yourapp.com` → `tenant = acme`. Common.
+- **Path**: `yourapp.com/acme/...` → `tenant = acme`. Also common.
+- **Header**: `X-Tenant-ID: acme`. For APIs.
+- **JWT claim**: embedded in the auth token. The modern default.
+
+The API gateway extracts the tenant and propagates to all services. Every service action is implicitly scoped to the current tenant.
+
+## Cross-tenant operations
+
+Admin or support team needs to view multiple tenants. Separate access path:
+- **Admin UI** with explicit tenant switcher.
+- **Audit log** of cross-tenant access.
+- **Never cache** a response across tenants (cache keys must include tenant).
+- **Read-only** access by default; writes require extra approval.
+
+Mixing tenant context in production code is the fastest way to leak data.
+
+## Billing and metering
+
+Multi-tenant means per-tenant billing:
+- **Usage metering**: count API calls, storage, compute minutes per tenant.
+- **Rate limits** tied to plan tier.
+- **Feature flags** per tenant for plan differentiation.
+
+Metering is a system of its own. Events from every service → metering pipeline → billing engine (Stripe, Chargebee, in-house).
+
+## Compliance implications
+
+- **HIPAA / SOC 2 / FedRAMP**: often require physical isolation. Pool model may not qualify.
+- **Data residency** (GDPR Article 3, China PIPL): tenant data must live in specific regions. Multi-region silo or regional pools.
+- **Right to deletion** (GDPR Article 17): pooled model requires careful implementation to find and delete one tenant's data; silo makes it trivial (drop DB).
+
+Enterprise sales require silo for the top customers. Product strategy includes "how do we migrate a tenant from pool to silo when they upgrade?"
+
+## Migrations in a pooled world
+
+Schema migration on a pooled DB affects all tenants at once. Zero-downtime migration (see [zero-downtime migrations](/topic/zero-downtime-migrations)) is essential — you can't take 1000 tenants offline for a schema change.
+
+In silo, migrations are per-tenant: parallelize across many DBs, rolling upgrade. Each DB is small, migrations faster individually.
+
+Trade-off: pool has one migration to coordinate (painful); silo has many to orchestrate (operationally expensive).
+
+## When to pick which
+
+- **Early-stage SaaS, SMB customers**: pool. Operational simplicity wins.
+- **Mid-stage, enterprise customers coming in**: bridged. Top 10% of tenants on dedicated shards.
+- **Regulated industries** (healthcare, finance, government): silo from day one. The compliance cost of refactoring later dwarfs the initial infra cost.
+- **Per-region residency requirements**: silo by region at minimum.
+
+Rarely: pure silo for SMB (too expensive), pure pool for enterprise regulated (too risky).
+
+<ProsCons
+  pros={[
+    "Pool: cheapest operationally; one codebase, one DB, one deploy.",
+    "Silo: strongest isolation; compliance and residency easy; per-tenant everything (versions, backups).",
+    "Bridge: scales to large customer bases while isolating VIP tenants.",
+    "Row-level security in Postgres provides defense-in-depth for pooled models.",
+  ]}
+  cons={[
+    "Pool: noisy neighbor problem; data leak risk from missing filter; compliance-limited.",
+    "Silo: operational overhead grows linearly with tenant count — migrations, backups, monitoring.",
+    "Bridge: tenant placement + rebalancing become real engineering effort.",
+    "Migrating a tenant from pool to silo (enterprise upgrade) is a non-trivial project per tenant.",
+  ]}
+  realWorld="Salesforce's architecture (pool with aggressive RLS) is the canonical early SaaS pattern — one DB serves thousands of orgs. Shopify runs on sharded MySQL (Vitess) with enterprise-tier merchants getting dedicated shards. Snowflake multi-tenancy isolates at the storage layer but pools compute via per-tenant warehouses. GitHub Enterprise Cloud is silo per enterprise; GitHub.com is pooled. Notion famously migrated from pool to sharded as scale grew; their engineering blog documents the pain."
+/>
+
+## Interview pitfalls
+
+- Defaulting to silo. Operational cost is crippling at scale.
+- Defaulting to pool for enterprise. Compliance and isolation will force a rewrite.
+- Ignoring the noisy-neighbor story. Pooled SaaS lives or dies by this.
+- Missing tenant_id in queries. Discuss row-level security and ORM-level enforcement as the mitigation.

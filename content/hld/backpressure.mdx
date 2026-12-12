@@ -1,0 +1,106 @@
+---
+slug: backpressure
+title: Backpressure and Flow Control
+level: HLD
+difficulty: Intermediate
+tags: [resilience, queueing, load]
+prerequisites: [load-balancing]
+summary: When the consumer can't keep up, the producer must slow down — or something, somewhere, blows up. The handful of patterns every streaming and async system eventually reinvents.
+nextLevel:
+  - circuit-breaker
+  - bulkhead-isolation
+---
+
+## The problem
+
+Producer generates 10k events/sec. Consumer processes 8k events/sec. Over an hour, the queue between them grows by 7M entries. Options:
+
+1. **Unbounded queue.** Wait indefinitely. Eventually: out of memory → consumer dies → outage.
+2. **Drop events.** Data loss, usually silent.
+3. **Block the producer.** Push the problem backward. The *producer* slows down to match the consumer. **This is backpressure.**
+4. **Scale the consumer.** Only helps if elastic capacity is available in time.
+
+Option 3 is the structurally correct answer for most streaming pipelines. The pressure flows upstream, eventually reaching whoever is generating work, who can either slow down, queue in their own durable system, or shed load.
+
+## Where backpressure comes from
+
+- **TCP's receive window.** Fundamental backpressure: receiver advertises how much buffer it has; sender respects it. Why TCP works.
+- **HTTP/2 flow control.** Per-stream credits. Server tells client "you can send up to N bytes before waiting."
+- **gRPC streaming.** Backpressure is explicit in bidirectional streams.
+- **Reactive libraries (RxJava, Project Reactor).** First-class backpressure protocols: Pull, Latest, Buffer, Drop, Error strategies.
+- **Kafka consumer poll.** The consumer calls `poll()` to fetch; if it never calls, the broker doesn't send. Implicit backpressure.
+
+## Four backpressure strategies
+
+### 1. Block (synchronous backpressure)
+
+Producer blocks until there's room. Simplest, most correct. Downside: a slow consumer stalls the entire pipeline. Caller code waits.
+
+Good for: internal pipelines where producer and consumer are tightly coupled. Within one process: bounded queues (ArrayBlockingQueue, channels in Go).
+
+### 2. Buffer with limit
+
+Hold up to N events in memory. When full, apply a secondary strategy (block / drop / spill to disk).
+
+Buffer sizing math: `buffer_size ≈ producer_rate × (consumer_recovery_time)`. If the consumer blips for 10 seconds and the producer does 10k/sec, buffer must be at least 100k.
+
+### 3. Drop
+
+Drop old events, drop new events, drop randomly. Common strategies:
+- **Drop oldest.** First-in-first-dropped. Best for stream processing where stale data has no value.
+- **Drop newest.** Reject new events while queue is full. Good if the consumer is catching up.
+- **Random sampling.** Keep a fraction. Good for telemetry where lower resolution is tolerable.
+
+Essential in metrics/log pipelines. You lose fidelity, but the system survives.
+
+### 4. Spill to disk
+
+When memory queue fills, write overflow to disk. Scales further; adds latency; introduces new failure modes.
+
+Kafka is spill-to-disk by default — it's a log, persistence is free. In-memory systems adding disk spillover is more complex (what gets written? how fast? what happens if disk fills?).
+
+## Backpressure across network boundaries
+
+Within one process, backpressure is a method call that blocks. Across network:
+
+- **HTTP 429 Too Many Requests.** Server tells client "slow down." Client must honor the `Retry-After` header.
+- **gRPC `RESOURCE_EXHAUSTED`.** Equivalent status code.
+- **Reactive Streams protocol.** Explicit credit-based: subscriber says "I can take 10 more events."
+- **Kafka consumer lag.** The broker doesn't push; the consumer pulls. If the consumer is slow, lag grows but the broker is unaffected. Monitor lag as a backpressure signal.
+
+## Load shedding — the last line
+
+When backpressure can't propagate all the way back (upstream is a user, you can't block them), drop requests at the edge.
+
+- **Adaptive concurrency.** Netflix's Vegas-style algorithm estimates the max concurrency the service can handle with acceptable latency; rejects beyond that.
+- **Priority-based shedding.** Drop low-priority requests first (background jobs, non-logged-in users).
+- **Circuit breaker.** Reject calls to known-sick dependencies early. See [circuit breaker](/topic/circuit-breaker).
+
+## Queueing math every design needs
+
+- **Little's Law**: `L = λ × W`. Queue length = arrival rate × wait time.
+- **Utilization 80% threshold**: above ~80% CPU/IO, queue length grows non-linearly. Stay below.
+- **Queue depth as a signal**: if your queue is always 10 deep, the pipeline is sized right. If it's growing, it's broken. If it's always 0, you're overprovisioned.
+
+<ProsCons
+  pros={[
+    "Correctness under load — the system never OOMs because a consumer slowed down.",
+    "Elasticity: producer naturally throttles when consumer is sick, no intervention required.",
+    "Composable: each stage of a pipeline independently applies backpressure to its upstream.",
+    "Load shedding at the edge keeps capacity for the requests that matter.",
+  ]}
+  cons={[
+    "Blocking backpressure is viral — a slow consumer stalls the producer, which stalls its caller, etc.",
+    "Drop strategies lose data silently — need monitoring to detect fidelity loss.",
+    "Across network boundaries, backpressure signals (429, RESOURCE_EXHAUSTED) must be respected by clients, which is often where implementations go wrong.",
+    "Buffer sizing is empirical — too small drops valid traffic, too large hides problems.",
+  ]}
+  realWorld="Netflix's adaptive concurrency libraries ship in every internal service — admission control based on observed latency, not a static limit. YouTube's video upload pipeline uses Kafka with per-partition consumer lag monitoring; when lag crosses a threshold, upload API returns 503 so clients retry, backpressuring all the way to the user's phone. Reactive Streams is a JVM standard for precisely this problem — library-level backpressure contracts across Reactor, RxJava, Akka Streams."
+/>
+
+## Interview pitfalls
+
+- Treating queues as infinite. They're not. An unbounded queue is a memory bomb.
+- Not identifying where pressure terminates. Pressure must flow somewhere — eventually, the user is told "wait" or "retry later."
+- Picking 'drop' without thinking about which drop strategy. Each has very different semantics.
+- Confusing backpressure with rate limiting. Rate limiting is proactive ('max 100 req/sec'). Backpressure is reactive ('I can't take more right now').

@@ -1,0 +1,73 @@
+---
+slug: design-twitter-feed
+title: Design Twitter's home feed
+prompt: Design the home timeline for a Twitter-like service. 300M daily users, each follows ~200 accounts on average, celebrities with 100M+ followers exist. Reads vastly outnumber writes.
+summary: Fan-out on write vs read. The celebrity problem. The hybrid everyone actually ships.
+references:
+  - caching-strategies
+  - event-driven-architecture
+rubric:
+  - Clearly distinguished fan-out-on-write from fan-out-on-read and named the tradeoffs.
+  - Called out the celebrity problem and proposed a hybrid.
+  - Specified where the materialized timeline lives (Redis sorted set by score=timestamp).
+  - Mentioned backfill for new follows and deletion propagation.
+  - Didn't hand-wave ranking — acknowledged chronological vs ranked and the implications.
+---
+
+## The two extremes
+
+**Fan-out on write (push).** When Alice tweets, write a copy of the tweet-id into each of her followers' timelines. Reads are a single lookup. Writes explode for popular users.
+
+**Fan-out on read (pull).** When Bob opens his feed, fetch the latest tweets from each account he follows, merge, sort, paginate. Writes are cheap. Reads are O(fanout_in) — fine for Bob who follows 200, terrible at scale across millions of concurrent readers.
+
+Neither extreme ships.
+
+## The hybrid
+
+- **Regular users** (`<` 10k followers): push on write.
+- **Celebrities** (`>` 10k followers): pull on read.
+- At read time: `materialized_timeline ∪ celebrities_followed_tweets_since_last_read`, then sort and page.
+
+The threshold is a tunable magic number. 10k is a fine starting point.
+
+## The storage
+
+- **Materialized timeline:** per-user Redis sorted set, score = tweet timestamp, member = tweet id. Keep the last ~1000 tweets, trim on insert.
+- **Tweet store:** key-value, shard by tweet id. Postgres works here; so does Cassandra.
+- **Social graph:** adjacency list per user (who you follow + who follows you). Postgres with indexes, or a graph DB if traversals get deeper than 2 hops (they rarely do).
+
+## The write path
+
+1. Insert the tweet.
+2. Publish `tweet.created` on the event bus.
+3. A fan-out worker consumes the event:
+   - If author is non-celebrity: enumerate followers in batches, append tweet id to each followers' Redis timeline.
+   - If celebrity: skip fan-out; readers pull.
+
+Fan-out is async — the tweet is "posted" before fan-out completes. Users see their own tweet via a special path (append to their own timeline synchronously).
+
+## The read path
+
+1. Fetch `N` entries from the materialized timeline (Redis).
+2. For celebrities the user follows, fetch their recent tweets directly.
+3. Merge-sort both streams.
+4. Hydrate tweet ids → full tweets from the tweet store (parallel multi-get).
+5. Rank / dedup / page.
+
+## Deletions
+
+Deletes are the dirty secret. You wrote tweet-id into a million timelines. Now you have to clean it up:
+- **Tombstone + soft delete:** keep tweet-id in timelines, but mark tweet as deleted. Readers filter at hydration. Cheap, correct.
+- **Eager cleanup:** a worker walks follower timelines removing the id. Expensive but keeps storage clean.
+
+Most large systems do tombstone + background compaction.
+
+## Backfill
+
+A new follow doesn't retroactively push old tweets to the follower's timeline. On first read after a new follow, pull the followed user's recent tweets to merge in. Or just don't — most timelines are forward-looking.
+
+## What I'd flag
+
+- **Ranking** turns the chronological problem into a feature-store problem. That's a whole second system.
+- **Spam / blocking** requires reversible edits to timelines. Treat as a stream of events.
+- **Cold cache on read** — on cache miss the pull path is expensive. Warm on login or on background heartbeat.

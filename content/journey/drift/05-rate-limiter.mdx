@@ -1,0 +1,80 @@
+---
+slug: rate-limiter
+journey: drift
+part: 5
+title: How a token-bucket rate limiter stopped bots from drowning Drift
+chirpMoment: Month 9. The Ganesh festival night. Half a million people need rides out of the city. Half a dozen scrapers and bots discover the matching API and start hammering it to resell slots. The matching service goes down for 40 minutes.
+topic: rate-limiter-token-bucket
+topics: [rate-limiter-token-bucket]
+checkQuestion: Token bucket, fixed-window, or leaky-bucket — which gives the smoothest experience for bursty but legitimate traffic, and what does each one do wrong under a Ganesh-night spike?
+---
+
+**Ganesh Chaturthi, 21:14.** The city had emptied the idols into the sea at Girgaum Chowpatty. Five hundred thousand people, give or take, were walking inland in a slow damp tide, wet feet and marigold petals stuck to their shoes, looking for a way home. Arjun was in the Lower Parel office with the lights off and three monitors on. Meera was in Dadar, on the phone with a driver who had just finished his sixth back-to-back ride and sounded, over the sound of wet traffic, elated.
+
+At 21:14 the matching-service graph did the thing Arjun had been quietly hoping it would never do.
+
+Error rate: 0.3%. Then 0.7%. Then 1.1%. The line did not spike. It climbed.
+
+He leaned forward.
+
+**21:17.** He pulled up the request log. Normal rider traffic was hitting the service at roughly its expected festival shape — demand up twentyfold, well within what he'd modeled for the night. But something was wrong with the distribution. There were three IP addresses sitting in the top of the request-count table that should not have been there. Each of them was issuing roughly four hundred requests per second against the `POST /match` endpoint.
+
+Four hundred per second. From one IP. No human was doing that. He typed one of the IPs into a WHOIS and got back a hosting provider in Mumbai whose address he recognized from a DDoS blog post two months earlier.
+
+"Meera," he said into the headset. "We've got scrapers on the matching API."
+
+"Doing what?"
+
+"Resellers, probably. Someone's farming slots and selling them downstream. On festival night it works because demand outruns supply. They book early at face price, mark it up, dump at pickup."
+
+"Why does that take us down."
+
+"Because they're hammering. Three scripts at four hundred a second each. Our matching service was built to serve honest riders, not to be a free API for an arbitrageur."
+
+**21:21.** The matching-service database connection pool saturated. The pool had sixty connections; at twelve hundred requests a second going mostly to the matcher, each spending more time on Redis lookups than before because the scrapers were flooding the Redis path too, the pool filled and new requests had to wait. Rider #1 — a tired woman in a wet sari with a sleeping child — pressed *book* in Dadar and the spinner spun and spun and the request timed out after seven seconds. The matcher was effectively unavailable. The scrapers kept hammering because they didn't care; their scripts had no UX.
+
+**21:24.** Arjun opened a second terminal and started blocking IP ranges at the load balancer, one by one, by hand. It was the stupid solution. It worked the way stupid solutions work — immediately but not at scale. He blocked one range. The matcher recovered for a minute. Another script spun up from a different range. He blocked that one. A third came online. By the fourth block the pattern was clear: this was going to be whack-a-mole all night unless he put a real limit in place.
+
+He didn't have one. Drift had grown without rate limits because at forty drivers, nobody abused the API. At four thousand drivers, nobody had thought to.
+
+**21:58.** He had blocked eleven IP ranges. The matcher was mostly up. A full forty minutes had passed during which honest riders had seen either spinners or 500s. Suresh, who usually did ten festival trips a night, had done three; his app had refused to accept new assignments twice. He called the office line at 22:07 and said, in a tone Arjun had never heard from him before, "Sir, the app is not working for me tonight. Why." Arjun apologized and said the full story on Monday.
+
+He hung up. He sat in the dark with the three monitors on. He thought: I have been avoiding the discipline of rate limiting for a year, because at any single moment it felt like a sophistication I hadn't earned. The result is that my driver thinks I'm incompetent and my rider thinks I'm broken.
+
+He wrote *rate limit — Monday* on a Post-it and stuck it to the monitor, under the one that said *If this fails, what fails with it?* that he'd borrowed from Maya Chen's Chirp post-mortem.
+
+## What he built in the following week
+
+He put the rate limiter at the API gateway, not in the matching service. The matcher never sees a request that the gateway has already decided to reject. The algorithm was **token bucket**, applied at three levels.
+
+**Per-user.** Sixty book-a-ride attempts per minute. A reasonable human — the panicky festival rider pressing book three times in a row — never hits this. A bot pressing every half-second hits it in two seconds.
+
+**Per-IP.** Three hundred requests per minute across all endpoints. A house with four phones all running Drift fits under. A household router doing legitimate NAT fits under. A scraper making four hundred requests a second hits the limit in three quarters of a second.
+
+**Per-endpoint, globally.** Ten thousand `POST /match` calls per second. A ceiling for the whole service. Even if every single one of those calls came from honest users, above ten thousand the service would brown out; above ten thousand you'd rather tell everyone to retry than to collapse under the load. The limit was a floor made of concrete.
+
+He had a small internal debate about the algorithm. He wrote the three options on the whiteboard one Friday afternoon.
+
+**Fixed window.** Easy to implement — one counter per window per key. But the edge of the window allowed burst-doubling: all of the window-1 budget at the last millisecond of window 1, plus all of the window-2 budget at the first millisecond of window 2. The matcher had just been knocked over by exactly this shape of problem under a different name. Rejected.
+
+**Leaky bucket.** Smooth output. But it rejected honest bursts — the user who opens the app, books, cancels because they picked the wrong driver, books again, within three seconds. That user had done nothing wrong. Leaky bucket would 429 them. User-hostile. Rejected.
+
+**Token bucket.** A bucket of capacity *N* refilled at rate *R*. Users could burst up to *N* without penalty, then throttled to *R* when the bucket was empty. Flexible, honest, fair. Chosen.
+
+He picked bucket size 60, refill rate one token per second. A human who pressed book sixty times in a row was welcome to; after that, they were throttled to the refill rate. The scraper's hundred requests back to back drained the bucket in sixty, then got 429s at one per second — well under the matcher's load floor.
+
+**The fence around the fix.** Rate limits that don't tell the truth are worse than no limits. Every 429 came back with a `Retry-After` header saying exactly how long the client should wait before trying again, and a `Link` header pointing at a documentation page describing the policy. Legitimate high-volume integrations — two corporate account holders who booked fleet trips programmatically — got an allow-listed per-user rate at the gateway, controlled by a small table in Redis.
+
+The month after, Meera asked him to put a status page up that showed the current rate limits per tier. The page took him an afternoon and ended the surprise-throttling complaints that had trickled in. He wrote one sentence at the top of the page: *We tell you the limits because the alternative is pretending we don't have any, and we do.*
+
+## What he thought about afterward
+
+He kept the dashboard of blocked IPs for a few months, out of curiosity. The scraper population stabilized; some of them figured out the rate limit and politely stayed under it, which he decided was fine. Honest arbitrageurs were, in their own way, part of the market. The *abusive* arbitrageurs — the ones who faked thousands of user accounts to multiply their per-user budget — got caught by a separate signup-frequency check Meera asked him to add that November. He added it. It worked.
+
+He realized, somewhere during that quarter, that the rate limiter wasn't about stopping bots. It was about guaranteeing something to Suresh — that on a festival night, his app would not lie to him because a faraway script had drained the pool. It was a promise he had failed to keep on Ganesh Chaturthi. It was a promise he would keep from then on.
+
+## The topics that fixed this
+
+- **[Rate limiter — token bucket](/topic/rate-limiter-token-bucket)** — the full algorithm, the sliding window variants, the discipline of applying it at the gateway.
+
+**What broke next**: a Coldplay concert generated a surge-pricing event that broke one city zone's state.

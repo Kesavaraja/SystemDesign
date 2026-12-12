@@ -1,0 +1,93 @@
+---
+slug: double-entry-bookkeeping
+journey: ledger
+part: 2
+title: Where the ₹18,400 went — and the invariant that would not let it leave
+chirpMoment: "Tuesday, 3:17 PM. An electronics merchant in Andheri calls to say his dashboard shows ₹18,400 but his bank doesn't. Aditi learns, in a week, why accountants have been using two columns for seven hundred years."
+topic: isolation-levels
+topics:
+  - isolation-levels
+  - write-ahead-log
+---
+
+**Tuesday, 3:17 PM.** The call came while Aditi was on a train from Pune to Mumbai for Felix's sister's engagement, which meant she answered it in the vestibule between two coaches, holding the laptop against her hip because the train was rocking and holding a paper cup of chai in her other hand because she had forgotten to put it down.
+
+The merchant on the other end was Mr. Patel, who ran an electronics shop in Andheri West called Patel Electronics & Mobiles. He had signed up to Ledger three weeks earlier because Felix had been his accountant for eight years before Ledger and because Mr. Patel trusted Felix in the way one trusts a person who has corrected one's GST filings twice without charging extra.
+
+Mr. Patel was speaking quickly. "Aditi, the dashboard says I have one lakh eighty-four thousand two hundred. The bank statement says one lakh sixty-five thousand eight hundred. Where is my eighteen thousand four hundred rupees."
+
+Aditi, holding the chai, said: "I will call you back in five minutes."
+
+She did not call back in five minutes. She called back in four hours.
+
+**7:48 PM.** By the time the train reached Dadar, she had the SQL query that explained it, and the explanation was worse than she had expected. Three transactions. Each had been processed in the following sequence:
+
+1. The Ledger handler received the webhook from the bank: payment completed for ₹6,133.
+2. The handler opened a Postgres transaction. UPDATE the transaction row to completed. UPDATE the merchant's balance from `X` to `X + 6133`. COMMIT.
+3. Meanwhile, the reconciliation worker — running every sixty seconds — had scanned for pending transactions, found this same row (which had been pending twelve seconds earlier), called the bank, got back `completed`, and had done its own UPDATE: set status completed, credit the merchant ₹6,133.
+
+Both paths had, in the course of their day, credited the merchant for the same transaction. Three times. Three transactions, three double credits, ₹18,400 that had never been real.
+
+Aditi stood on the platform at Dadar station with her laptop under her arm and a crawling, hot embarrassment on the back of her neck. The idempotency key had done its job on the `transaction` table — the UNIQUE index had prevented duplicate rows. But the balance update had not been guarded by anything. Two workers, racing to credit a merchant for a payment both of them had legitimately observed. A row-level lock on the transaction row would not have helped; they were updating a different table.
+
+She opened WhatsApp and typed one line to Felix. *I need to talk to you about how accountants record transactions.*
+
+Felix, who was somewhere in the function hall listening to a cousin's speech, replied: *Finally.*
+
+**Wednesday, 9:11 AM.** They sat in Startup Oasis with the window open to the FC Road traffic and Felix had a yellow legal pad in front of him and was drawing two columns. Debit. Credit. He drew a horizontal line between them and wrote, at the top: *Journal entry, for every event, two sides.*
+
+"This," he said, tapping the pad, "is seven hundred years old. Luca Pacioli, Venice, 1494. A friar. He wrote the first textbook. Every transaction has two sides. If you only write one side, you cannot find your mistakes, and therefore you cannot have a business."
+
+"We only wrote one side."
+
+"You wrote one and a half. You wrote a transaction row — which is good — and a balance update, which is a derived number. Our mistake is that we treat the balance as the source of truth. In an accounting system, the balance is a *consequence* of the entries. Never a thing you write directly."
+
+Aditi had grown up with a mother who kept household accounts in a hardbound notebook, two columns, blue ink on the left and red ink on the right, balanced every Sunday. She had thought of this as a quaint habit. She now understood that her mother had been doing enterprise accounting on a kitchen table, and that she, Aditi, had failed to.
+
+"So," she said, slowly. "Every state change writes two rows. Never one. A payment is a debit on the customer's clearing account and a credit on the merchant's revenue account. Both rows reference the same journal entry. The sum of debits equals the sum of credits, or the entry is invalid."
+
+"Yes."
+
+"And the balance is just a view. `SELECT SUM(credits) - SUM(debits) FROM entries WHERE account = ?`."
+
+"Yes. Expensive. But correct."
+
+"We can cache it."
+
+"We can cache it. But the source of truth is the entries."
+
+They redesigned the schema that morning. `journal_entry` had an id, a timestamp, a description, an idempotency key, and a status. `journal_line` had a journal_entry_id, an account_id, a side (DEBIT or CREDIT), an amount, and a currency. There was a CHECK constraint: within one journal_entry, the sum of DEBIT amounts had to equal the sum of CREDIT amounts, enforced by a trigger. There was a single invariant for the entire system: for every account, at every moment, the sum of its debits minus its sum of credits equalled its balance. Any query at any time could verify it. If the invariant broke, the system had a bug, and the bug had to be the first thing anyone looked at.
+
+Felix wrote, on the back of the legal pad: *Trial balance must balance. If it doesn't, stop.*
+
+Aditi stuck the sheet to the wall above her monitor with blue tape.
+
+**Thursday, 2:04 PM.** They wrote the migration. Every existing `transaction` row became one `journal_entry` with two `journal_line` rows: a debit against the bank's incoming-funds account, a credit to the merchant's revenue account. They backfilled Mr. Patel's three duplicated payments by writing a correcting entry — a journal entry that debited Mr. Patel's revenue account by ₹18,400 and credited the bank's incoming-funds account by ₹18,400, with a description that said, in plain English, *reversal of duplicated credit from reconciliation race, 2024-04-16.*
+
+They did not delete any row. Aditi had learned, in the last forty-eight hours, that in a ledger you never erase. You correct. The history is the proof.
+
+Mr. Patel was on speakerphone when Felix walked him through the correction. Aditi watched Felix's hands drawing the two columns in the air — debit on the left, credit on the right — even though Mr. Patel couldn't see.
+
+"You see, Mr. Patel," Felix said, "the money was never yours. It was a duplicate credit from our side. The ledger now reflects the reality. Your bank balance and our dashboard will both read one lakh sixty-five thousand eight hundred. They will match."
+
+"And this will not happen again."
+
+"We will build the system so it cannot happen again. The database itself will refuse."
+
+"Felix. I believed you about the GST. I believe you about this."
+
+He hung up. Felix sat back in his chair. Aditi was already at the whiteboard. She was drawing the journal entry diagram, with little Ts and arrows, the way her mother had drawn them on Sundays.
+
+**Friday evening.** Felix went home at 7. Aditi stayed until 11. She was doing one more thing, which was writing a Postgres function called `assert_trial_balance()` that selected every account's debits and credits, summed them, and raised an exception if any account's sum did not reconcile. She wired it into the CI pipeline. Every deploy now ran the trial balance on the test database as its final step.
+
+On the back page of her notebook she wrote: *the next problem will be a webhook that arrives twice and tricks us into writing two journal entries with different idempotency keys.*
+
+She underlined it. She closed the notebook. She went home.
+
+## The topics that fixed this
+
+- **[Isolation levels](/topic/isolation-levels)** — double-entry as the invariant; balances as consequences, not stored state.
+- **[Isolation levels](/topic/isolation-levels)** — why two workers both reading `pending` and both writing `completed` was a race the database could not prevent at read-committed.
+- **[Write-ahead log](/topic/write-ahead-log)** — the Postgres primitive that gave Aditi a way to reason about ordering when she stopped trusting last-write-wins.
+
+**What broke next**: a bank's webhook started arriving twice for the same payment, with different retry policies on each side, and Aditi had to decide what *idempotent* actually meant.

@@ -1,0 +1,125 @@
+---
+slug: circuit-breaker
+journey: drift
+part: 8
+title: How circuit breakers stopped one slow service from taking down everything
+chirpMoment: Year 1.5. The ETA microservice — a nice-to-have that shows "driver arriving in 4 min" — goes slow. Within 8 minutes, no one in Mumbai can book a ride. The ETA display is not even on the booking path, but booking is down anyway.
+topic: circuit-breaker
+topics: [circuit-breaker, bulkhead-isolation, backpressure, retry-patterns]
+checkQuestion: The ETA service wasn't on the booking path, but booking still went down. Trace the resource — not the call graph — that connected them.
+---
+
+The thing that broke booking was a feature Arjun had built in two afternoons as a birthday present to himself. *Driver arriving in 4 min.* A small gray string next to the driver's photo. It had been in production for eleven months and had never caused a single ticket. He was proud of it. Meera teased him about it. It was on the demo deck.
+
+It took down Mumbai at 6:14 PM on a Thursday.
+
+Rhea saw it first. She was the new engineer, four months in, and she had a habit of pulling up the booking dashboard every evening around five while she waited for her coffee to brew. At 6:13 the *bookings per minute* number, which should have been climbing as the evening rush began, instead flattened. At 6:14 it dropped off a cliff.
+
+She messaged the on-call channel.
+
+> **rhea**: booking rate falling off? not seeing a deploy
+>
+> **priya**: on it
+
+Priya opened the four-signals dashboard they had copied from Chirp's post-mortem blog six months ago. Three services were green. One — `eta-service` — had a p99 latency panel the color of a stop sign. The number read *8,142ms*.
+
+"Arjun," she said in the channel. "ETA is dying."
+
+"ETA is not on booking," Arjun typed back. He was in a cab across town, replying one-handed. "Users don't need an ETA to book. Just skip it."
+
+"We `await` it," Priya said.
+
+He looked at the ceiling of the cab. He saw the booking handler in his head, line by line. He had written half of it himself. The offending line, the one he had typed in a hurry on a Tuesday in May, was unmistakable.
+
+```javascript
+async function bookRide(req) {
+  const driver = await matchingService.findDriver(req)
+  const eta = await etaService.compute(driver, req.pickup)  // ← this
+  await ridesDB.insert({ driver, eta, ... })
+  return { driver, eta, rideId }
+}
+```
+
+The `await` was innocent on paper. It read like English. In production it meant: every booking request held an HTTP handler open for the entire duration of the ETA call. When ETA's p99 climbed from 50ms to 8 seconds, every booking request held a handler for eight seconds. The handler pool filled. New bookings got *504 Gateway Timeout*. Mumbai, which had been booking twelve hundred rides a minute, was now booking twenty-two.
+
+Riders saw *"No drivers available."*
+
+There were plenty of drivers. The booking pool couldn't reach them.
+
+---
+
+Priya rolled the last three deploys back, which did nothing — ETA hadn't been deployed in a week. She tried restarting the ETA service, which brought it back for forty seconds before it died again. Eventually the ETA on-call engineer — a contractor named Devika — messaged *redis pool exhausted on our side, patching now, give me ten minutes.* She was true to her ten minutes. At 6:34 PM Mumbai started booking normally again.
+
+Arjun was out of the cab by then, standing on the sidewalk outside a chaat place, reading the incident channel with his thumb and not eating.
+
+It was the second time in six months that a *peripheral* service had taken down a *critical* one. First notifications-for-Chirp (a story the team had read). Now ETA-for-Drift. The lesson was the same and Drift had not yet learned it.
+
+He typed in the channel:
+
+> **arjun**: tomorrow 10am meeting room 2. we're not shipping features next week. we're going to the gym.
+
+---
+
+**The gym, which is what Drift called the week.** Priya ran it. She started at the whiteboard the way she always did.
+
+"A circuit breaker," she said, "is a state machine that wraps a dependency call. It watches the error rate and latency. When they cross a threshold, the breaker *opens* — subsequent calls fail fast, without even touching the dependency, for a timeout window. Then it goes *half-open* and lets a trickle through to probe. If the trickle succeeds, closed. If not, open again."
+
+She wrote the policy Drift would adopt:
+
+- Latency p99 > 2× baseline for 10 seconds → open.
+- Error rate > 20% over 30 seconds → open.
+- Open duration: 30 seconds, then half-open probe.
+
+"And the first dozen slow ETA calls on Thursday —"
+
+"— would have tripped the breaker. For the next thirty seconds, `etaService.compute` would have returned a default. Booking would have kept working. Users would have seen *driver arriving soon* instead of *driver arriving in 4 min*. Zero incidents."
+
+See **[circuit breaker](/topic/circuit-breaker)** for the state machine.
+
+---
+
+**Fix 2 — the boring part.** The breaker alone wasn't the fix. You also had to know what the call site was supposed to *do* when the breaker opened. Priya made the team go through every synchronous service call in the codebase. There were two hundred and forty-one of them.
+
+Every one got classified into one of four buckets:
+
+- **Fallback to default** (ETA, rating weight, suggested-tip) — reasonable constant, no user-visible pain.
+- **Fallback to stale cache** (user profile, driver profile) — return the last known good value, log the staleness.
+- **Skip entirely** (receipt email, analytics event) — omit, write to a reconciliation table.
+- **Fail the request** (payment charge, ride-state write) — these are critical; no fallback; surface the error.
+
+The classification work took three days. It was tedious. Rhea said, at the end of the second day, that she had never understood why engineering managers talked about *discipline* until this. Priya nodded. *This is discipline,* she said. *The library is five hundred lines. The thinking is the fix.*
+
+---
+
+**Fix 3 — bulkheads.** Even with a breaker, Drift was still running one shared HTTP connection pool for every downstream service. A saturated ETA was still consuming slots other services needed. Priya split the pools:
+
+```
+etaService:     max 50 connections,  500ms timeout
+paymentsService: max 100 connections, 10s timeout
+matchingService: max 500 connections, 2s timeout
+```
+
+A saturated ETA pool now stayed in its pool. Threads waiting on ETA were bounded by that pool's size. The rest of booking kept running. The vocabulary was **[bulkhead isolation](/topic/bulkhead-isolation)** — a ship stays afloat with one flooded compartment because the walls hold.
+
+---
+
+**Fix 4 — the retry audit.** Drift's codebase had dozens of retry loops. Priya counted thirty-eight. Most were *retry three times with one-second delays* — innocent-looking, catastrophic in combination. Slow dependency plus retries plus ten clients equals traffic amplification right when the dependency was asking for less load.
+
+Audit rules: max 3 attempts; exponential backoff (100ms, 300ms, 900ms) with ±20% jitter; never retry on 4xx; retries disabled while the breaker was open. See **[retry patterns](/topic/retry-patterns)**.
+
+And **[backpressure](/topic/backpressure)** — the pattern where, instead of failing fast, you push slowness *upstream* and let the client slow down gracefully. Drift adopted it on the driver-side heartbeat path, where the server told the clients *slow down* with HTTP 429s before the server itself fell over.
+
+---
+
+On Friday afternoon of the gym week, Priya shipped the circuit-breaker library company-wide. Arjun deployed it himself. The next time ETA had a bad day — three weeks later, a longer outage this time, nearly an hour — Drift's booking rate wobbled by two percent and recovered, and nobody tweeted about it.
+
+Nobody tweeting about you is, Arjun thought, a kind of success.
+
+## The topics that fixed this
+
+- **[Circuit breaker](/topic/circuit-breaker)** — the state machine and Drift's policy numbers.
+- **[Bulkhead isolation](/topic/bulkhead-isolation)** — pool splits so a bad neighbor cannot drain the whole building.
+- **[Backpressure](/topic/backpressure)** — when the fix is to push slowness upstream, not fail fast.
+- **[Retry patterns](/topic/retry-patterns)** — the full discipline, not the one-line convenience.
+
+**What broke next**: the Postgres primary couldn't take another vertical scale-up. Priya said the word *shard* in a tone that made Arjun's stomach drop.

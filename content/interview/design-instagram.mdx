@@ -1,0 +1,95 @@
+---
+slug: design-instagram
+title: Design Instagram
+prompt: Design a photo-sharing service. Users post photos (and stories), follow others, and scroll a ranked home feed. Target 500M DAU, 2 photos per user per day, feed opens 20× per user per day.
+summary: The feed-generation problem meets the photo-storage problem, meets ranking at scale. Every tradeoff from fan-out, hot keys, and CDN caching shows up.
+references:
+  - fan-out-write-vs-read
+  - sharding-strategies
+  - hot-key-mitigation
+  - caching-strategies
+  - cdn-architecture
+rubric:
+  - Sized storage and QPS before choosing a design.
+  - Picked a hybrid fan-out (push for most, pull for celebrities) and defended the threshold.
+  - Named the storage tier — photos in S3-shape object store, metadata in a sharded DB, feed in a cache.
+  - Addressed the hot-key problem for celebrity accounts and viral posts.
+  - Separated the ranking service from feed storage.
+  - Handled stories separately — ephemeral, 24h TTL, different access pattern.
+---
+
+## Numbers first
+
+- 500M DAU × 2 photos/day = **1B photos/day**. Peak ~30k writes/sec.
+- 500M × 20 feed-opens = **10B feed reads/day**. Peak ~250k reads/sec.
+- Each feed open returns ~20 posts → **5T post-renders/day** at the ranker.
+- Storage: 1B × 500 KB/photo (post-resize across variants) = 500 TB/day = **~180 PB/year** raw, 540 PB with 3× replication.
+
+Read-heavy by 100:1. Photo storage is the dominant cost. Feed computation is the dominant *latency* concern.
+
+## Three services that must exist
+
+**Photo service.** Upload, store, serve. Photos go to object storage (S3-shape). CDN sits in front. Metadata (owner, caption, geo, created_at) in a sharded DB keyed by `photo_id`.
+
+**Social graph service.** `follows(a, b)` — denormalized two ways: `followers_of(user)` and `follows_of(user)`. Sharded by the user id on each side. Reads cached aggressively.
+
+**Feed service.** Materialized home timeline per user, stored in Redis. Written by fan-out on post for non-celebs, merged with celebrity outbox on read.
+
+## Fan-out — the hybrid
+
+See [fan-out on write vs read](/topic/fan-out-write-vs-read). Threshold around 10k followers:
+
+- **Normal user posts** → fan-out writer enqueues N tasks, one per follower, each appending to that follower's timeline list in Redis.
+- **Celebrity posts** → written only to the poster's own outbox. At feed-open time, the feed service reads (cached timeline) ⊕ (last 24h from each celebrity followed), merges, ranks.
+
+At 500M DAU with a Zipf follower distribution, maybe 50k accounts cross the celebrity threshold. Their posts fan out to zero inboxes; everyone else's post fans out to the median follower count.
+
+## Ranking
+
+The feed is not reverse-chronological anymore. Classic pipeline:
+
+1. **Candidate generation** — pull last 500 posts across all followees (post-fan-out materialization or merged from celebrity outboxes).
+2. **Light ranking** — cheap model (linear regression or small tree) scores each candidate on ~20 features, keeps top 200.
+3. **Heavy ranking** — DNN scores final top 20 on ~500 features.
+4. **Diversity pass** — don't show 5 posts from the same user in a row.
+
+Latency budget ~100ms end-to-end. Feature store (Redis) is the hot path.
+
+## Stories vs posts
+
+Stories have a different access pattern: 24h TTL, viewed sequentially, usually once. Store in a separate Redis cluster with hard TTL on keys. Don't put them in the same timeline.
+
+## Photo pipeline
+
+```
+Upload → API gateway → photo service
+                           │
+                     write original to S3
+                           │
+                     enqueue resize job
+                           │
+                 ┌─────────┴──────────┐
+                 ▼                    ▼
+           thumbnail, small    medium, large
+           (resized async,     served from CDN
+            still viewable
+            immediately via
+            on-the-fly resize
+            at the edge)
+```
+
+Resizing is async — the home feed shows thumbnails that may be freshly computed at the edge for the first few seconds post-upload.
+
+## What I'd flag as risks
+
+- **Hot keys for viral posts.** A single post at 10M views/hour hits one row. Apply [cache at the edge](/topic/cdn-architecture) + local in-process cache in the feed service.
+- **Fan-out write amplification.** If average follower count creeps up, write load grows linearly per post. Monitor and shift the celebrity threshold down.
+- **Social graph writes.** New follows invalidate both users' cached followers/follows lists. Dual-write pattern + CDC to keep an async replica.
+- **PII and deletion.** A photo deletion must fan out to CDN, resize pipeline, feed caches. GDPR 30-day deletion is a cross-service orchestration.
+
+## Interview pitfalls
+
+- Not sizing before designing. The numbers tell you it's read-dominated and storage-costly.
+- Pure fan-out on write. Celebrity math falls off a cliff immediately.
+- Treating the ranker as a single model. Candidate-gen → light → heavy is the standard shape; expect to be asked.
+- Ignoring stories. They're a different system shoved into the same product.

@@ -1,0 +1,165 @@
+---
+slug: distributed-tracing
+title: Distributed Tracing
+level: HLD
+difficulty: Intermediate
+tags: [observability, latency, microservices]
+prerequisites: [observability-golden-signals]
+summary: One request, many services, one trace. The only way to see where latency goes in a microservices architecture. Hard to get right; essential at scale.
+nextLevel:
+  - observability-golden-signals
+  - service-mesh
+---
+
+## The data model
+
+A **trace** = a tree of spans, each representing one unit of work in one service.
+
+```
+Trace: GET /checkout (trace_id=abc123)
+└─ api-gateway (span, 450ms)
+   ├─ auth-service (span, 20ms)
+   ├─ cart-service (span, 80ms)
+   │  └─ cart-db (span, 60ms)
+   └─ checkout-service (span, 320ms)
+      ├─ payment-service (span, 200ms)
+      │  └─ stripe-api (span, 180ms)
+      └─ inventory-service (span, 100ms)
+         └─ inventory-db (span, 70ms)
+```
+
+Each span has:
+- **trace_id** — shared across the whole trace.
+- **span_id** — unique per span.
+- **parent_span_id** — points to the enclosing operation.
+- **start, duration**.
+- **service.name, operation.name**.
+- **status** (ok, error).
+- **attributes** (http.method, db.statement, custom tags).
+- **events** (log-like entries anchored in time within the span).
+
+## Propagation — the wire format
+
+A request crosses service boundaries; the trace context must cross too. W3C Trace Context standardized the HTTP header:
+
+```
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             ^^ ^________version/trace id______^ ^____span id____^ ^flags
+```
+
+- Ingress service generates `trace_id` if none present; emits its own `span_id`.
+- Outgoing calls carry the current `span_id` as the `parent`.
+- Each receiving service generates a new `span_id` with the received one as parent.
+
+This propagation must happen in *every* call path: HTTP, gRPC, Kafka, SQS, SNS, in-process async. Every missing hop is a broken trace.
+
+## Sampling — the cost control
+
+Tracing every request is expensive:
+- Spans are bytes; at millions of RPS, terabytes of span data per day.
+- Trace storage (Jaeger, Tempo, Honeycomb, Datadog) is $$$.
+
+Sampling strategies:
+
+### Head-based sampling
+
+Decide at the start of the trace. Simple: `random() < 0.01` = trace 1% of requests.
+
+- **Pros**: cheap to implement; no buffering.
+- **Cons**: you miss the 1% of errors buried in 99% of success. The rare slow request = usually not sampled.
+
+### Tail-based sampling
+
+Collect every span in a buffer; decide at the end whether to keep based on outcome.
+
+- **Pros**: 100% of errors, 100% of slow traces, sampled subset of normal.
+- **Cons**: expensive buffer; requires a collector that holds spans briefly before deciding.
+
+Tools like OpenTelemetry Collector, Grafana Tempo, Honeycomb support tail sampling.
+
+### Per-endpoint rates
+
+Critical endpoints (checkout) at 100%, background jobs at 0.1%, probes at 0%. Mix and match.
+
+## OpenTelemetry — the standard
+
+Before 2019: every vendor had their own SDK (Datadog agent, New Relic agent, Jaeger client, Zipkin client). Migration between backends was painful.
+
+**OpenTelemetry (OTel)** unifies the instrumentation layer:
+- One SDK per language.
+- One wire format (OTLP).
+- Multiple backend exporters.
+
+Application code emits spans via the OTel API; the collector (a service you run) routes to Jaeger / Datadog / Honeycomb / all three. Vendor lock-in pushed to the collector config, not the application code.
+
+Every modern language has mature OTel libraries. For greenfield, start here.
+
+## Auto-instrumentation vs manual
+
+- **Auto**: libraries hook into HTTP clients, DB drivers, gRPC runtimes to create spans automatically. OpenTelemetry has auto-instrumentation for 50+ libraries. Cheap, broad coverage.
+- **Manual**: add `tracer.startSpan("business-operation")` at interesting points in your code. Expensive to add, more meaningful when it's there.
+
+Start with auto for every library call. Add manual spans for business operations (process-order, validate-fraud) that aren't I/O calls.
+
+## What to trace
+
+- **HTTP requests** between services (free with auto-instrumentation).
+- **DB queries** (free; include `db.statement` as a tag).
+- **Cache lookups** (useful to see hit/miss patterns).
+- **External API calls** (critical for latency breakdown).
+- **Background jobs** (don't skip; batch jobs have traces too).
+- **Message consumption** (propagate trace context through queues).
+
+What *not* to trace at per-span granularity:
+- Function calls within one service (too noisy; use spans for I/O boundaries).
+- Metric increments (use metrics for counting, not traces).
+
+## The fan-out problem
+
+A request to the frontend triggers 100 downstream calls in parallel. The trace has 101 spans; viewing it in a UI is useless — too many bars, no obvious bottleneck.
+
+Mitigations:
+- **Span attributes** to filter/group: `batch.size`, `fetch.target`.
+- **Flame-graph views** that collapse similar spans.
+- **Service maps** that aggregate traces into a graph view rather than viewing individual traces.
+
+## Correlation with logs and metrics
+
+The whole observability story works together:
+
+- **Trace ID in every log line**. `grep trace_id=abc123` pulls all logs for one request across services.
+- **Trace ID exemplars in metrics**. A p99 latency spike points to specific trace IDs you can inspect.
+- **Metrics derived from spans**. Service maps compute error rate per service from span data.
+
+This correlation is what makes traces actionable. Without it, you have pretty graphs and no workflow.
+
+## Common failure modes
+
+- **Broken propagation**. One service doesn't forward the trace header. Downstream spans show as new traces. Fix: audit every HTTP/gRPC/Kafka boundary.
+- **Over-collected spans**. 100% sampling + no quota. Trace backend OOMs.
+- **Missing high-cardinality attributes**. `db.statement` as a span attribute with 10M distinct SQL strings explodes the index.
+- **Clock skew across services**. Spans appear to end before their parents. Harmless but confusing.
+- **Trace lost in async**. Kafka message consumed hours later; propagating the trace context through the message headers is manual work.
+
+<ProsCons
+  pros={[
+    "Only tool that shows where latency goes across services — unmatched for debugging distributed slowdowns.",
+    "OpenTelemetry standardizes instrumentation; swap backends without re-instrumenting.",
+    "Tail-based sampling captures the rare interesting trace (errors, slow requests).",
+    "Correlation with logs/metrics via trace_id makes multi-signal debugging workable.",
+  ]}
+  cons={[
+    "Instrumentation coverage must be ~100% or traces are fragmented.",
+    "Sampling trade-off: head-based is cheap but misses errors; tail-based is expensive.",
+    "Backend cost grows linearly with span volume; teams routinely over-collect.",
+    "UX of tracing UIs is still clunky for high-fan-out traces.",
+  ]}
+  realWorld="Google's Dapper paper (2010) introduced the distributed-tracing model everyone copies. Jaeger (Uber, 2015) and Zipkin (Twitter, 2012) are the open-source canon. Honeycomb popularized high-cardinality event-based observability as an alternative/complement. Datadog APM is the dominant commercial offering. OpenTelemetry has united the industry since 2019 — most modern teams start with OTel SDKs + Grafana Tempo or Datadog as the backend."
+/>
+
+## Interview pitfalls
+
+- 'We'll add logging.' Logs are not traces; you can't see latency across services.
+- Treating traces as 100% of traffic. Sampling is required; pick the strategy.
+- Ignoring propagation. One missing hop breaks the chain.
+- Not naming OpenTelemetry. Interviewer will nudge you there if you skip it.

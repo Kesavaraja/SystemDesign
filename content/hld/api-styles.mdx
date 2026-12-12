@@ -1,0 +1,121 @@
+---
+slug: api-styles
+title: API Styles — REST vs gRPC vs GraphQL
+level: HLD
+difficulty: Beginner
+tags: [api-design, protocols, serialization]
+prerequisites: [load-balancing]
+summary: Three dominant patterns for inter-service APIs. Each one wins in a specific context and loses in others. Picking by preference instead of by workload costs you for years.
+nextLevel:
+  - service-discovery
+  - service-mesh
+---
+
+## The three styles
+
+| | REST | gRPC | GraphQL |
+|---|---|---|---|
+| **Transport** | HTTP/1.1 or 2 | HTTP/2 (bidi) | HTTP (any) |
+| **Encoding** | JSON (usually) | Protobuf binary | JSON |
+| **Schema** | OpenAPI (optional) | .proto (required) | GraphQL SDL (required) |
+| **Over-fetching** | Yes | Yes | No (query selects fields) |
+| **Streaming** | SSE, chunked | Native server/client/bidi | Subscriptions |
+| **Browser support** | ✅ | ⚠️ (via gRPC-Web) | ✅ |
+| **Codegen** | Optional | Mandatory | Mandatory for typed clients |
+| **Human-debuggable** | ✅ | ⚠️ (need .proto) | ✅ |
+
+## When REST wins
+
+- Public APIs for third parties. Every language has an HTTP client. JSON is human-readable. Postman works.
+- Resource-oriented domains. "Users, orders, products" map cleanly to `GET /users/42`.
+- Caching helps — HTTP cache headers, CDN layers understand REST responses.
+- Browsers are first-class clients. No gRPC-Web gymnastics.
+
+Weaknesses: over-fetches (want name, get all fields); under-fetches (want user + their orders = 2 round trips); no schema enforcement by default.
+
+## When gRPC wins
+
+- Service-to-service internal RPC in a polyglot org. Protobuf gives you codegen for Java, Go, Python, Rust, C++, etc. from one .proto file.
+- Latency-sensitive paths. Protobuf is 3-10× smaller than JSON; HTTP/2 multiplexes; typed codegen is faster to serialize.
+- Streaming. Bidirectional streams are first-class — chat, telemetry, long-running jobs.
+- Strong schema evolution. Protobuf's field numbers + required/optional/repeated handle backward-compat better than JSON.
+
+Weaknesses: harder to debug by hand. Browser support requires a proxy. CDN caching doesn't understand it.
+
+## When GraphQL wins
+
+- Many clients with different data needs. Mobile wants small payloads, desktop wants rich data, dashboards want aggregates. One schema, each client queries what it needs.
+- Mobile apps on bad networks. Fewer round trips (fetch user + orders + items in one query) and smaller payloads.
+- Rapidly-evolving product. Add a new field to the schema, clients adopt at their pace. No API versioning dance.
+- Federation. GraphQL Federation (Apollo) lets multiple services expose parts of one schema.
+
+Weaknesses: N+1 problem on the server (one query → many DB hits). Caching is per-query, not per-URL — CDN won't help. Complexity: write your own query complexity limiter or get DOSed. Learning curve.
+
+## The REST sub-conversation
+
+REST is a spectrum, not a protocol. Levels (Richardson Maturity Model):
+
+- **Level 0**: HTTP POST everywhere. Just RPC over HTTP.
+- **Level 1**: Resources with URIs. `/users/42`.
+- **Level 2**: HTTP verbs. GET/POST/PUT/DELETE used correctly.
+- **Level 3**: HATEOAS — responses include links to related actions. Almost nobody does this in practice.
+
+"REST" in most interviews means Level 2. Stripe, GitHub, Twilio are all Level 2.
+
+## gRPC's unique strengths
+
+- **Interceptors**: cross-cutting concerns (auth, logging, retry) live in interceptors, not spread across handlers.
+- **Deadline propagation**: a gRPC call carries its deadline; downstream calls inherit. See [retry patterns](/topic/retry-patterns).
+- **Error model**: typed error codes (`UNAVAILABLE`, `DEADLINE_EXCEEDED`), not HTTP status code soup.
+- **Metadata**: typed headers with structure, not stringly-typed HTTP headers.
+
+## GraphQL's unique traps
+
+- **N+1**: resolving `users { orders { items } }` naively hits the DB once per user, then once per order. Fix: DataLoader (batch + cache per request). Mandatory discipline.
+- **Query complexity**: a malicious client can craft a query that recurses 100 levels. Enforce depth + complexity limits server-side.
+- **Caching**: `POST /graphql` with a query body — CDN can't cache. Options: persisted queries (hash → query, GET-able) or application-level cache.
+- **Mutations**: GraphQL mutations are POSTs with no HTTP cache semantics — treat like any other state-changing API.
+
+## Hybrid pattern — the common real-world answer
+
+```
+Browser ─► GraphQL gateway ─► internal gRPC services ─► databases
+Mobile  ─┘                                             
+```
+
+- **Edge**: GraphQL. Clients get flexible queries, strong types.
+- **Internal**: gRPC. Fast, strict, codegen-friendly.
+- **Third-party integrations**: REST. Universal compatibility.
+
+Every API style has its tier.
+
+## Versioning
+
+- **REST**: `/v1/users`, `/v2/users`. Clear but bloats URL space. Sunset policy required.
+- **gRPC**: service named `userservice.v2.UserService`. Same pattern, more explicit.
+- **GraphQL**: additive-only. Deprecate fields with `@deprecated`, retire after clients migrate. No `v2`.
+
+GraphQL's additive-only model is pleasant in theory and painful when you need to actually remove something — the deprecation window can be years.
+
+<ProsCons
+  pros={[
+    "REST: universal; works with every language and every HTTP tool.",
+    "gRPC: binary, typed, streaming — the right choice for internal microservices.",
+    "GraphQL: client-driven field selection eliminates over/under-fetching pain.",
+    "Each style has deep tooling in its niche; you don't have to reinvent anything.",
+  ]}
+  cons={[
+    "REST: no schema by default → integration bugs; JSON over the wire is wasteful at scale.",
+    "gRPC: hard to debug by hand; browser support is awkward; needs code generation infrastructure.",
+    "GraphQL: N+1 is a trap; caching is hard; query complexity attacks require defenses.",
+    "Picking by taste rather than workload means living with the wrong choice for years.",
+  ]}
+  realWorld="GitHub transitioned from REST (v3) to GraphQL (v4) for their public API — flexibility won. Netflix uses GraphQL Federation for their internal backend-for-frontend pattern across hundreds of microservices. Google, Square, and Uber use gRPC for essentially all internal service-to-service traffic. Stripe and Twilio stayed REST — predictable public APIs with great docs beat theoretical efficiency gains."
+/>
+
+## Interview pitfalls
+
+- 'gRPC is always faster.' True for hot paths, irrelevant for everything else.
+- 'GraphQL eliminates REST problems.' It swaps them for new ones (N+1, complexity DoS).
+- 'REST is old.' Still the right call for public APIs.
+- Picking one for the whole system. The hybrid (GraphQL at edge, gRPC internal, REST for third parties) is what most mature teams land on.

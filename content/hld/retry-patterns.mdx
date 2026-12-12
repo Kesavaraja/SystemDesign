@@ -1,0 +1,147 @@
+---
+slug: retry-patterns
+title: Retry Patterns — Backoff, Jitter, Budgets
+level: HLD
+difficulty: Beginner
+tags: [resilience, reliability, patterns]
+prerequisites: [load-balancing]
+summary: Naive retries make outages worse. Three ideas — exponential backoff, jitter, retry budgets — turn 'try again' from a weapon into a tool.
+nextLevel:
+  - circuit-breaker
+  - backpressure
+---
+
+## The naive version is the problem
+
+```ts
+while (true) {
+  try { return await call() }
+  catch { /* retry */ }
+}
+```
+
+What this does during an outage: when the downstream service goes down, every caller retries continuously. Retries pile up. The downstream comes back and gets hit with 10× normal traffic. It immediately dies again. This is called a *retry storm* and it kills services every week.
+
+## Three ideas, in order
+
+### 1. Exponential backoff
+
+Wait longer between each attempt.
+
+```
+attempt 1: wait 1s
+attempt 2: wait 2s
+attempt 3: wait 4s
+attempt 4: wait 8s
+attempt 5: wait 16s
+```
+
+Formula: `delay = base × 2^attempt`. Cap at `max_delay` (typically 60s).
+
+Why this helps: spreads retry attempts across time instead of clustering them.
+
+### 2. Jitter
+
+Exponential backoff alone has a problem: if 1000 callers fail at the same instant, all 1000 wait exactly 1s, then all 1000 retry at the same instant. You get a perfectly synchronized retry storm.
+
+Jitter randomizes the wait.
+
+- **Full jitter** (recommended): `delay = random(0, base × 2^attempt)`. Half the waits are short, half long. Even distribution.
+- **Equal jitter**: `delay = (base × 2^attempt / 2) + random(0, base × 2^attempt / 2)`. Half fixed, half random.
+- **Decorrelated jitter**: `delay = min(max_delay, random(base, prev_delay × 3))`. The AWS library default.
+
+Full jitter is the industry standard for most workloads. A few percent faster recovery than no jitter; dramatically better under load.
+
+### 3. Retry budget
+
+Even with backoff and jitter, aggressive retries can overwhelm a service. Google SRE's solution: *retry budget*.
+
+Each caller tracks a sliding window of (requests, retries). The ratio is capped:
+
+```
+retry_ratio = retries_last_60s / requests_last_60s
+if retry_ratio > 0.10:   # max 10% of traffic is retries
+  reject new retries, serve the original error
+```
+
+Means: in a healthy system, retries are rare and fit under the budget. During an outage, after retries exceed 10%, the retry mechanism stops amplifying. The downstream sees at most 1.1× its normal traffic, not 10×.
+
+## Classify errors before retrying
+
+Not every error deserves a retry.
+
+| Error | Retry? |
+|---|---|
+| Network timeout, connection refused | ✅ |
+| HTTP 5xx (except 501) | ✅ |
+| HTTP 429 Too Many Requests | ✅ with `Retry-After` |
+| HTTP 408 Request Timeout | ✅ |
+| HTTP 4xx (bad request, unauthorized, etc.) | ❌ |
+| gRPC `UNAVAILABLE`, `DEADLINE_EXCEEDED` | ✅ |
+| gRPC `INVALID_ARGUMENT`, `PERMISSION_DENIED` | ❌ |
+| Business errors (insufficient funds, etc.) | ❌ |
+
+Retrying a 400 just wastes capacity. Retrying a 500 might succeed.
+
+## Idempotency is required
+
+If you retry a non-idempotent operation, duplicates happen. Payment gets charged twice. Order gets placed twice.
+
+Pair every retry with:
+- An **idempotency key** — see [idempotent consumer](/topic/idempotent-consumer).
+- A server that dedups by that key for a window (typically 24h).
+
+For `POST`/`PATCH`/`DELETE`, idempotency is on you. For `GET`/`PUT` (natively idempotent per HTTP spec), the operation itself is safe but you still want to cap retries.
+
+## Where to retry
+
+- **Not at every layer.** If the client retries 3× and the gateway retries 3× and the service-to-service call retries 3×, you've multiplied — 27 attempts from one logical request. Pick one layer.
+- **Closer to the user is usually better** — the user can see the progress and decide to give up. Service-internal retries should be modest (1-2) and fast.
+- **Never retry across a user-perceived boundary** without telling the user. A silent 30-second retry on a POST looks like a hang.
+
+## Deadline propagation
+
+A retry only makes sense while the overall request is still within deadline.
+
+```
+User: 2-second deadline
+  Gateway: forwards with 1.8s deadline (shaving 200ms for itself)
+    Service A: forwards with 1.5s deadline
+      Service B: forwards with 1.2s deadline
+      Service B retries once — at attempt 2, only 500ms left
+```
+
+Each hop shaves for its own work and propagates the remaining budget. Retries at a lower layer stop when the deadline is gone. gRPC and Google's internal infrastructure do this natively; most ad-hoc stacks don't, and that's where retry storms are born.
+
+## Pairing with the circuit breaker
+
+Retries without a [circuit breaker](/topic/circuit-breaker) are a weapon. Together:
+
+- **Breaker open** → immediate error, no retry attempts.
+- **Breaker closed** → retry per the above rules.
+- **Breaker half-open** → one probe, no retry if the probe fails.
+
+The breaker stops retries from attacking a known-sick dependency. Retries deal with transient errors inside otherwise-healthy service.
+
+<ProsCons
+  pros={[
+    "Transforms transient failures into user-visible successes with no code change at the called service.",
+    "Exponential backoff + jitter is the single highest-leverage resilience pattern per LOC.",
+    "Retry budgets bound amplification during real outages.",
+    "Deadline propagation prevents waste on requests the user has already given up on.",
+  ]}
+  cons={[
+    "Retries without idempotency double-send money, orders, messages.",
+    "Retries at every layer multiply — a system with 4 retry layers at 3× each sends 81 attempts for one logical request during outages.",
+    "Harder to debug: latency includes retry waits, so a slow call might be succeeding on attempt 4.",
+    "Retry policy is fundamentally a tuning parameter — wrong settings make outages worse.",
+  ]}
+  realWorld="AWS SDKs ship with exponential backoff + full jitter by default — the 2015 blog post on jitter is a canonical read. Google's SRE book codifies retry budgets; their internal RPC libraries enforce a 1.1× ceiling across the fleet. Stripe's retries doc is a model: pair idempotency keys with exponential backoff and never retry 4xx errors."
+/>
+
+## Interview pitfalls
+
+- 'We'll just retry on error.' Interviewer asks 'what about retry storms?'
+- Missing idempotency. Retried `POST /charges` without a key = duplicate charges.
+- Retry at every layer. Multiplied attempts turn a problem into an outage.
+- No deadline. Retries keep going after the user left the page.

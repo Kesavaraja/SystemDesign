@@ -1,0 +1,33 @@
+---
+slug: url-shortener-qps
+title: URL shortener — peak redirect QPS
+prompt: A URL shortener serves 100M redirects per day on average. Traffic is 50:1 read-to-write. Estimate peak redirect QPS. Then estimate the cache size needed to hold the top 1% hot URLs covering 99% of traffic, assuming each cache entry is ~200 bytes.
+expectedRange: Peak QPS 3k-6k, cache 2-20 GB
+category: throughput+storage
+hints:
+  - Average QPS is simple division. Peak is 2–3× average.
+  - For the cache — you need total unique URLs first. Writes/day × days of history.
+  - Hit 99% of traffic with 1% of URLs = classic Pareto.
+---
+
+## Reference working
+
+**Peak QPS**
+
+- Daily redirects: 100M
+- Average: 100M / 86,400 ≈ **~1,150 QPS**
+- Peak (2–3×): **~2,500–3,500 QPS**
+
+**Cache sizing**
+
+- Writes/day = reads/day / 50 = 2M writes/day
+- Over 3 years: 2M × 365 × 3 ≈ **2.2B unique URLs**
+- Top 1%: 22M URLs
+- Memory: 22M × 200 bytes = **~4.4 GB**
+- Round up to a 6–8 GB Redis instance for headroom.
+
+## What strong answers add
+
+- Flag that if traffic isn't uniform over 24 hours (it isn't — there's a US daytime peak), peak is closer to 3–5× average, not 2–3×.
+- Note that a tiered cache (CDN edge cache + Redis) shifts load off the service tier.
+- Bring up the long tail — even "cold" URLs get occasional traffic, so cache misses need to be fast.

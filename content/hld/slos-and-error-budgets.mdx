@@ -1,0 +1,123 @@
+---
+slug: slos-and-error-budgets
+title: SLOs and Error Budgets
+level: HLD
+difficulty: Intermediate
+tags: [reliability, sre, risk]
+prerequisites: [load-balancing]
+summary: Make reliability a numerical target you can run out of. Then let the budget decide when to ship features vs harden the system. Google SRE's single most-adopted idea.
+nextLevel:
+  - observability-golden-signals
+  - deployment-strategies
+---
+
+## The vocabulary
+
+- **SLI** (Service Level Indicator) — a measurable thing. "Fraction of requests completing successfully in under 500ms." A number between 0 and 1 over a window.
+- **SLO** (Service Level Objective) — the target for an SLI. "99.9% of requests succeed in under 500ms over 30 days." Internal commitment.
+- **SLA** (Service Level Agreement) — the SLO you make externally, with contractual consequences. Typically looser than SLO (you want internal headroom).
+- **Error budget** — `1 − SLO`. If your SLO is 99.9%, your budget is 0.1% of requests allowed to be bad over the window.
+
+## Why error budgets change the conversation
+
+Pre-SLO, "reliable" was a feeling. After enough incidents, teams shipped more cautiously; after enough calm weeks, pressure to ship rose. Argument without numbers.
+
+Error budget makes it numerical. You get 0.1% of 30 days of requests to spend. Big launches? Spend some. Bad release? Pay down the budget. Budget exhausted? **No feature launches until you've repaired the balance.**
+
+The rule: engineering teams get to decide *how* to balance reliability vs velocity. The budget decides *when* they have to shift the balance.
+
+## Picking SLOs — numbers that matter
+
+### What to measure
+
+Pick things users notice:
+- "Successful page load in < 2 seconds"
+- "Checkout completes without error"
+- "Message delivered within 5 seconds"
+
+Not:
+- "CPU under 80%"
+- "Database queries succeed"
+
+User-visible metrics only. Internal correctness bugs that users don't notice shouldn't count against the budget.
+
+### How many 9s?
+
+| SLO | Downtime / month | Downtime / year | Realistic for |
+|---|---|---|---|
+| 99% | 7 h | 3.5 days | Low-stakes internal |
+| 99.9% | 43 min | 8.8 hours | Most SaaS |
+| 99.95% | 22 min | 4.4 hours | Payments, ride-hail |
+| 99.99% | 4 min | 52 min | Trading, telecom |
+| 99.999% | 26 sec | 5 min | GPS, telephone switches |
+
+Each extra 9 costs 10× the engineering investment. Picking 99.999% for a social app is burning money; picking 99% for a payment system is negligent.
+
+### Rolling windows
+
+- **30-day rolling**: standard. Budget is "whatever bad happened in the last 30 days."
+- **90-day rolling**: for more stable SLOs.
+- **Calendar month**: resets at midnight on the 1st — predictable but makes mid-month incidents sting more.
+
+Google defaults to 30-day rolling. Prometheus-based tooling natively supports it.
+
+## Burn rate alerts
+
+Static thresholds are noisy. Burn rate alerts are the modern alternative:
+
+> "At the current rate of error, we'll burn the entire month's budget in 1 hour."
+
+That's a page-worthy alert, even if the current error rate "looks normal" in absolute terms. It accounts for both the rate *and* the window.
+
+Multi-window alerts (Google SRE Workbook):
+- **Fast burn**: 1-hour window + 5-minute window, both burning > 14.4× SLO → page immediately.
+- **Slow burn**: 6-hour + 30-minute windows, both burning > 6× → page within the hour.
+- **Very slow**: 3-day + 6-hour windows → ticket.
+
+The windows catch different incident shapes: sudden crashes vs slow leaks.
+
+## Common failure modes
+
+- **SLO too strict.** Budget is always exhausted. Team ignores it; it becomes a formality. Loosen until the numbers reflect actual tolerable reliability.
+- **SLO too loose.** Budget is never exhausted. Team ignores it; bad incidents slip through. Tighten until it binds some of the time.
+- **Picked a non-user-visible SLI.** "CPU under 80%" as an SLO. Users don't experience CPU. Pick latency, error rate, or availability.
+- **Multiple SLOs, no prioritization.** If everything is critical, nothing is. Pick 3-5 top SLOs per service.
+- **Budget never spent on launches.** The budget exists to be used for feature velocity sometimes. A team at 99.99% SLO with a monthly budget of 4 minutes should use some of it to ship.
+
+## The handoff
+
+A well-run SLO process looks like:
+
+1. **Weekly**: look at burn rate. Discuss as a team.
+2. **Monthly**: review 30-day actual vs SLO.
+3. **Quarterly**: review whether SLO targets still reflect user expectations and business reality.
+
+When budget is exhausted, pre-agreed policies kick in:
+- No non-critical launches.
+- Mandatory reliability work until budget recovers.
+- Post-mortems are prioritized over roadmap items.
+
+The pre-agreement is what makes the system work. Debating "should we launch?" in a crisis is how feature teams bulldoze SRE.
+
+<ProsCons
+  pros={[
+    "Makes reliability discussable with numbers — no more arguing from feelings.",
+    "Error budget is a lever: lets teams ship when things are stable, forces hardening when they're not.",
+    "Burn-rate alerts catch problems before they violate SLO, not after.",
+    "Scales from team to org: tech executives can review SLOs; engineers can act on burn rate.",
+  ]}
+  cons={[
+    "Picking the right SLO is hard; wrong numbers make the whole system a formality.",
+    "Correlated failures violate the math — one DB outage burns hours of budget in minutes.",
+    "Overhead: measuring, reviewing, discussing takes real time; teams burn out on process.",
+    "User perception of reliability is not the SLI you can measure — a user who can't log in sees 100% unavailability, not 99.9%.",
+  ]}
+  realWorld="Google's SRE book canonized SLOs and error budgets in 2016; every modern tech company has at least adopted the vocabulary. Netflix runs SLOs per critical user journey (start playing, continue playing) — not per microservice. Stripe publishes public SLO numbers for payment success rates. The Nobl9 and Datadog SLO products were built around this framework specifically."
+/>
+
+## Interview pitfalls
+
+- 'We'll aim for 99.999%.' Nobody needs that but telcos and trading. Justify your target.
+- Conflating SLO and SLA. External commitments should be looser than internal targets.
+- No burn-rate alerting. Static thresholds are noisy and late.
+- Picking internal metrics as SLIs. Users care about outcomes, not CPU.

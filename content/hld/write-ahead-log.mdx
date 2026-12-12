@@ -1,0 +1,132 @@
+---
+slug: write-ahead-log
+title: Write-Ahead Log (WAL)
+level: HLD
+difficulty: Intermediate
+tags: [storage, durability, databases]
+prerequisites: [database-choice-sql-vs-nosql]
+summary: Write to the log first, then to the page cache. The pattern that makes every durable database durable. Postgres, Kafka, RocksDB, LevelDB, every LSM — all WAL underneath.
+nextLevel:
+  - lsm-tree
+  - change-data-capture
+---
+
+## The pitch
+
+To make a change durable, you must write it to disk. Writing random pages scattered across the disk is slow. Writing to a single append-only file is fast. Solution: **write the intent to a sequential log first (fsync); apply to the real data structures asynchronously.**
+
+```
+Request: "set X = 42"
+  │
+  ▼
+Append to WAL: "set X = 42, txn=12345"
+  │ fsync
+  ▼
+ACK to client "committed"
+  │
+  ▼  (lazily, in background)
+Apply to in-memory index + main storage (B-tree, LSM memtable, etc.)
+```
+
+After a crash, replay the WAL from the last checkpoint. Any committed transaction is recovered; any in-progress one is rolled back (its WAL entries lack a `COMMIT` marker).
+
+## The three WAL rules
+
+1. **Log before data.** The intent must be durable before the ACK. If you ACK before fsync, a crash loses committed data.
+2. **Single sequential writer.** The log is append-only. Multiple writers coordinate through a sequencer; the disk I/O is one stream.
+3. **Checkpoint to bound recovery time.** Periodically, flush in-memory state to disk + truncate WAL. Otherwise recovery replays every write since the system's beginning.
+
+## What goes in the log
+
+Two schools:
+
+- **Physical logging**: "page 7384 now has this byte pattern." Postgres, InnoDB. Fast to replay (just copy bytes). Replay doesn't need the DB logic to be loaded.
+- **Logical logging**: "UPDATE user SET name='X' WHERE id=42." MySQL binlog (STATEMENT mode). Compact. Replay requires knowing the schema and running the same code.
+- **Hybrid**: MySQL's binlog ROW mode logs after-images per row; Postgres's WAL + logical decoding emits both.
+
+Logical logging is what powers [CDC](/topic/change-data-capture) — you can tail the WAL and feed changes to downstream systems.
+
+## fsync is the whole performance story
+
+- **No fsync**: committed data is in page cache; a power loss loses it. Fast, unsafe.
+- **fsync per commit**: durable, slow. ~5-10ms per sync on HDD, 0.1ms on NVMe.
+- **Group commit**: batch N commits into one fsync. Throughput grows ~linearly; latency grows by group size.
+- **fsync every N ms**: durable within N ms; batches implicitly. Postgres `synchronous_commit = off` lets you trade.
+
+Modern NVMe makes "fsync per commit" viable at ~10k commits/sec per node. Still, group commit is universal in high-throughput databases.
+
+## WAL as a replication primitive
+
+The WAL is a complete record of changes. Stream it to a replica and apply in order — you have replication for free.
+
+- **Postgres streaming replication**: sends WAL records to standby, standby applies.
+- **MySQL binlog replication**: same pattern, logical format.
+- **Kafka**: *is* a WAL you can subscribe to. Partitions are logs; consumers replay from offsets.
+
+CDC pipelines exist because the WAL is a well-defined changefeed you can tail without touching application code.
+
+## Checkpoints
+
+Replaying the entire WAL on recovery is too slow at scale. Fix: periodic checkpoints.
+
+A checkpoint:
+1. Flushes all dirty pages to the main data files.
+2. Records "WAL position X is now durable in the data files."
+3. Allows WAL before X to be truncated.
+
+Checkpoint frequency balances:
+- **Recovery time** (frequent checkpoints = short replay).
+- **Checkpoint cost** (flushing pages is expensive, causes latency spikes).
+- **WAL disk usage** (infrequent = big WAL files to store).
+
+Most databases ship a sensible default (every ~5 minutes) and let you tune.
+
+## WAL vs direct writes to B-tree pages
+
+Why not just write the data directly?
+
+- **B-tree page updates are random I/O.** One row modification touches one or more leaf pages at random positions.
+- **WAL writes are sequential.** Single append, single fsync.
+- **Sequential sustained write throughput is 100-1000× random**. Sequential = full disk bandwidth. Random = limited by seek time (HDD) or write amplification (SSD).
+
+The WAL turns random writes into sequential writes + lazy random flushes. The flushes can be batched, reordered, or coalesced.
+
+## WAL in LSM trees — doubled up
+
+[LSM trees](/topic/lsm-tree) have their own log structure (SSTables). But they still use a WAL for durability:
+
+- Memtable (in-memory sorted structure) accumulates recent writes.
+- WAL records them durably.
+- When memtable fills, it's flushed as an SSTable; the corresponding WAL segment is retired.
+
+The WAL is the recovery mechanism for the memtable. Without it, a crash loses everything in the memtable.
+
+## Failure modes
+
+- **WAL corruption**: a torn write (power loss during fsync) can leave a partial record. Databases detect with checksums; truncate at the last complete record.
+- **WAL disk fills**: if checkpoints lag, WAL grows. Postgres can stall writes if WAL disk is full — a surprise outage waiting to happen. Monitor WAL disk usage.
+- **Replica lag**: if a replica is slow to apply WAL, the primary's WAL retention grows. Can cascade into primary disk pressure.
+- **Infinite recovery**: if the WAL contains a transaction that references dropped tables or missing schemas, recovery can fail entirely. Rare but has happened.
+
+<ProsCons
+  pros={[
+    "Transforms random writes into sequential writes — 100× throughput on spinning disks, still 10× on NVMe.",
+    "Enables crash recovery with predictable time bounds (based on checkpoint cadence).",
+    "WAL is the replication primitive — streaming replication, CDC, and logical decoding all build on it.",
+    "Battle-tested: every durable DBMS uses some form of WAL.",
+  ]}
+  cons={[
+    "fsync cost is real — bad SSD = bad database.",
+    "WAL disk fills if checkpoints or replicas fall behind; surprise outage.",
+    "Logical vs physical logging is a design decision with downstream consequences for replication format.",
+    "Crash recovery time grows with WAL size since last checkpoint — tune checkpoints or risk hour-long startups.",
+  ]}
+  realWorld="Postgres's WAL has been the reference implementation since 1999; nearly every modern DB borrows from it. Kafka is the pattern taken to its logical conclusion — the WAL *is* the product. RocksDB and LevelDB use WAL + memtable + SSTables; MongoDB's WiredTiger does the same. SQLite's WAL mode (optional since 2010) made concurrent reads + writes possible in the embedded world."
+/>
+
+## Interview pitfalls
+
+- 'Just write to the data file.' You've reinvented the pre-WAL world; random I/O will kill throughput.
+- No fsync discussion. 'Durability' without fsync is a UX, not a guarantee.
+- Confusing WAL with the data file. WAL is the log of changes; data file is the materialized state.
+- Forgetting checkpoints. A WAL-only system has unbounded recovery time.

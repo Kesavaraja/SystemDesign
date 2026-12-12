@@ -1,0 +1,49 @@
+---
+slug: facebook-october-2021
+title: Facebook — the 6-hour BGP outage
+date: 2021-10-04
+company: Meta (Facebook)
+impact: ~6 hours down globally. Facebook, Instagram, WhatsApp, Oculus, internal tools all offline. Estimated $100M revenue loss plus incalculable reputational and secondary damage.
+summary: A routine backbone maintenance command withdrew Facebook's BGP routes from the internet. Their DNS nameservers became unreachable, which took the entire asset down — including the physical door badges to enter the data centers to fix it.
+preventedBy:
+  - circuit-breaker
+  - feature-flags
+tags: [bgp, dns, blast-radius, change-management]
+---
+
+## What happened
+
+A Meta engineer ran an audit command intended to assess the available capacity on the backbone network. A bug in the command allowed it to proceed beyond its intended scope and disconnect the BGP routes that Facebook's backbone announced to the public internet.
+
+Facebook's backbone and DNS infrastructure were tightly coupled: when the backbone withdrew its BGP announcements, the DNS nameservers (which lived inside the backbone) became unreachable from the internet. Without DNS, no client — not users, not Meta's own internal services, not the engineering team's tools — could resolve any Facebook-owned hostname.
+
+The recovery compounded the problem:
+- Remote engineers couldn't log in, because auth depended on DNS.
+- The physical data centers had locked doors with electronic badges. The badge system depended on internal DNS.
+- Engineers who did reach data centers physically could not easily re-establish network paths because the tooling for doing so also depended on the backbone.
+
+Total time to recovery: ~6 hours. The majority of that was physical access and manual intervention.
+
+## Why it broke
+
+1. **A single command could withdraw routes globally.** There was no circuit breaker on BGP updates — no "are you sure?" check for commands that would disconnect the entire backbone.
+2. **DNS lived inside the failure domain it was serving.** Facebook's recursive and authoritative DNS depended on reachability through the backbone. When the backbone went away, so did DNS — for Facebook itself.
+3. **Operational dependencies were circular.** Internal tools depended on DNS. Badge access depended on internal network. Recovery tooling depended on working DNS.
+4. **The audit tool lacked safety constraints.** It was powerful enough to execute a change but didn't validate the change's blast radius before applying.
+
+## What would have prevented it
+
+- **Multi-region, out-of-band DNS.** At minimum, DNS for operational infrastructure (not customer-facing) should resolve outside the failure domain being managed.
+- **Blast-radius limits on configuration changes.** A change that affects global routing should require explicit multi-engineer approval and a staged rollout. Feature flags for infrastructure changes: start at 1% of PoPs, observe, widen.
+- **Manual override for physical access.** Physical building security should not be a software system that can fail with its primary business.
+- **Chaos drills that assume network isolation.** Facebook had never fully drilled "we are globally disconnected from the internet, how do we recover?" The first time it happened, the answer was "slowly and in person."
+- **Circuit breaker on route withdrawal.** See [circuit breaker](/topic/circuit-breaker) — the same pattern that stops cascading failure in application code stops cascading failure in networking. A system that detects it has just withdrawn the last route to a critical IP range should refuse the operation.
+
+## The interview lesson
+
+When designing any global control plane, ask:
+1. **If the control plane breaks, can you reach the controls to fix it?** Facebook couldn't.
+2. **What's the blast radius of one operation?** If one command can affect global routing, you need safety layers.
+3. **Where do your operational dependencies live?** Auth, DNS, VPN, badges — if they all depend on the thing they manage, the first severe outage is unrecoverable from remote.
+
+The broader lesson: as systems become more integrated and automated, the failure modes become more catastrophic and the recovery depends on things you don't normally think about — like whether the door opens.

@@ -1,0 +1,100 @@
+---
+slug: hot-key-mitigation
+title: Hot Key Mitigation
+level: HLD
+difficulty: Intermediate
+tags: [sharding, skew, caching]
+prerequisites: [sharding-strategies]
+summary: Power-law distributions are cruel. One Beyoncé tweet, one viral product, one trending ticker — and the uniform-hash sharding you lovingly designed hits 100% CPU on one shard.
+nextLevel:
+  - cache-stampede
+  - fan-out-write-vs-read
+---
+
+## Where hot keys come from
+
+- **Viral content.** A celebrity tweet, a trending product, a flash sale item.
+- **Workflow skew.** All orders for the US market in one `region=US` partition.
+- **Tenant whales.** The Fortune 500 customer whose shard is 100× any other.
+- **Monotonic keys.** `created_at` or auto-increment IDs — every write goes to the newest shard.
+
+The common thread: real distributions are power-law, uniform-hash sharding assumes uniform, and the gap is where your pager fires.
+
+## Detection
+
+- **Per-shard metrics.** CPU, QPS, p99 per shard. If one shard is 10× the others, you have skew.
+- **Top-K sampling.** Sample keys at the proxy layer with Count-Min Sketch. Top offenders surface naturally.
+- **Server-side offender logging.** DynamoDB's `HOT_PARTITION` metric, Cassandra's wide-partition warnings — if your DB offers one, enable it.
+
+## Mitigation menu
+
+### 1. Local caching
+
+The hottest reads don't hit the shard at all. A short-TTL (1–5s) in-process cache on the API gateway absorbs 10,000 duplicate requests → 1 fetch. Works great for *read* hot keys.
+
+- Pair with [cache stampede](/topic/cache-stampede) fixes so the 1 fetch stays 1.
+- Doesn't help writes.
+
+### 2. Key splitting (write sharding)
+
+For high-write hot keys — a global counter, a leaderboard — split one logical key into N physical keys:
+
+```
+likes:post:42         → likes:post:42:0, likes:post:42:1, ..., likes:post:42:99
+```
+
+Writes hash to a random subkey. Reads sum across all subkeys. 100× the write capacity; 100× the read cost (acceptable for low-read-high-write counters).
+
+### 3. Request coalescing
+
+Multiple concurrent writes to the same key → batch them. A 50ms coalescing window at the service layer turns 10k writes/sec into 1 write every 50ms (= 20/sec) carrying the aggregate delta. Used heavily for counters and metrics.
+
+### 4. Read replicas for the hot shard
+
+Add replicas just for the hot shard. Reads fan out across replicas. Cheap for read-heavy hot keys, doesn't help writes.
+
+### 5. Promote to its own shard
+
+Move the hot key — or the hot tenant — to a dedicated shard with no neighbors. Dynamo and Vitess support this (via "shard splits"). Simple once the tooling exists; writing that tooling the first time takes months.
+
+### 6. Content-aware routing
+
+For specific known hot items (celebrities, trending products), bypass the normal routing: serve from a CDN edge cache, a dedicated in-memory replica, or a pre-materialized value. [Fan-out on read for celebrities](/topic/fan-out-write-vs-read) is this pattern at scale.
+
+### 7. Rate-limit the offender
+
+If a hot key comes from one abusive client, rate-limit per client. This is the "it's not actually hot, it's abuse" fix.
+
+## Which fix for which pattern
+
+| Hot-key shape | Best fix |
+|---|---|
+| Read-heavy, cacheable | Local cache + request coalescing |
+| Write-heavy counter | Key splitting |
+| Read-heavy, uncacheable | Read replicas on that shard |
+| Tenant whale | Dedicated shard (promote) |
+| Celebrity in a social graph | Read-time fan-out (see link above) |
+| Abuse | Rate limit |
+
+<ProsCons
+  pros={[
+    "Each mitigation attacks one specific shape — targeting the right one buys 10–1000× headroom.",
+    "Local caching and coalescing are nearly free to add.",
+    "Key splitting turns a sharding problem into pure arithmetic.",
+    "Content-aware routing works at the edge, keeping the origin cold.",
+  ]}
+  cons={[
+    "Detection is reactive — you learn about the hot key from an outage, not a plan.",
+    "Key splitting breaks range scans and transactions on the split key.",
+    "Dedicated shards need operational tooling that takes months to build the first time.",
+    "Layered fixes interact — a cache + coalescer + replica can mask a bad shard-key choice for years before the real problem surfaces.",
+  ]}
+  realWorld="DynamoDB's adaptive capacity (2018) auto-rebalances when it detects a hot partition — but it's a last resort, and AWS tells you to design with uniform keys first. Twitter handles celebrity tweets with the write-vs-read-fanout hybrid plus edge caches. Coinbase uses key splitting on trading-pair order books (`BTC-USD:0` through `BTC-USD:15`) during high-volatility events; the aggregator merges reads."
+/>
+
+## Interview pitfalls
+
+- Assuming hash sharding fixes skew. Hashing a key that appears 1M times still puts it all on one shard.
+- Not mentioning a detection path. If your design can't tell you *which* key is hot, you can't mitigate it.
+- Recommending key splitting for range queries. You've just scattered the data.
+- Treating hot keys as an edge case. For any power-law distribution — which is ~every social product — they are the mainline case.

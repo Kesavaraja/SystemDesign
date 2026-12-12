@@ -1,0 +1,91 @@
+---
+slug: circuit-breakers
+journey: chirp
+part: 6
+title: How circuit breakers kept one bad feature from killing all of Chirp
+chirpMoment: Year 1, 1:47 AM. A deploy ships a subtle deserialization bug in the notification pipeline. An infinite retry loop saturates workers. Backpressure flows upstream. Twelve minutes later, nobody can post.
+topic: circuit-breaker
+topics: [circuit-breaker, bulkhead-isolation, retry-patterns, observability-golden-signals]
+checkQuestion: Why do circuit breakers need a half-open state instead of just closed and open?
+---
+
+The first buzz, Maya slept through. The second buzz, she remembered later, sounded angrier. By the third she was sitting up in bed with her phone's flashlight on, trying to figure out why the screen said *PagerDuty — critical — post-service*.
+
+She hadn't written an alert for post-service in months. Posts just worked.
+
+**1:49 AM.** She padded into the kitchen in a Chirp hoodie and boxers, because that is what a Series A CEO wears at 1:49 in the morning. The laptop was on the counter where she'd left it. Slack opened to a single bubble from Priya, posted ninety seconds earlier:
+
+> **priya**: it's bad
+
+Maya typed *how bad* and deleted it. Priya, when she said bad, meant bad. Instead she opened the on-call runbook, which read, in its entirety, *contact priya*.
+
+She called.
+
+"I can't post." Priya's voice was flat. "I've been trying for six minutes. Every tenth request goes through."
+
+"Timeline?"
+
+"Fine. Reads fine. Writes dying."
+
+Maya's thumb hit the top-right corner of the Chirp app on her phone. The compose button. She typed *testing*. She tapped send. The spinner spun, and spun, and after seven seconds returned the single word she had come to hate during her last outage: *Hmm.*
+
+**1:53 AM.** They were on screenshare. Priya had the four-signals dashboard up — the one Maya had meant to build three weeks ago and hadn't. Instead there was a grab bag of Grafana panels Priya had assembled in real time, overlapping and cramped.
+
+"Post-service CPU is fine," Priya said. "Memory fine. DB connections fine."
+
+"Why is post-service dying, then."
+
+"Because it's waiting on notifications-service. See this —" a red line, climbing. "Request time to notifications: 50ms a minute ago, 8 seconds now. Post-service calls it inline. So when notifications is slow, posts queue. When posts queue, the pool fills. When the pool fills, new posts time out. That's what the user sees."
+
+"Why is notifications slow."
+
+Priya tabbed into the notifications-service logs. They scrolled so fast Maya could only read the heights and shapes. Red everywhere. The same six words, over and over.
+
+```
+TypeError: Cannot read property 'user_id' of undefined
+```
+
+"We shipped this afternoon," Priya said. "New notification type. *Someone you follow was mentioned.* The deserializer throws on a specific edge case. Then it retries. Forever."
+
+"Forever."
+
+"The retry policy was inherited from a utility class nobody's touched in a year. It's `retry until success`. There is no success."
+
+Maya closed her eyes. She could see the architectural drawing she'd sketched at the whiteboard the week before, a blameless little rectangle labeled `notifications` with an arrow pointing *into* the box called `post-write`. Posts had always called notifications inline because, well, you had to notify people when there was a new post, and notifications had always been fast, and nobody had drawn the line between *fast* and *will never fail*.
+
+Posts should never have been able to care whether notifications worked.
+
+**2:01 AM.** Priya rolled back the deploy. The notifications-service recovered inside a minute. Post-service, drained of its poisoned queue, took another four minutes to stop timing out. At 2:06 Maya posted the word *testing* and watched it appear in her timeline, instantly, which felt disproportionately like relief.
+
+She sat at the kitchen counter and stared at the laptop screen for a long time.
+
+"I want three things," she said, eventually. Priya was still on the call. "I want notifications to be in a circuit breaker, so if it dies we don't die. I want it off the post pool entirely, in its own pool, so it can't drown posts even when it's healthy. And I want the four-signals dashboard built by Friday. Not a grab bag. The real one."
+
+"And a public post-mortem," Priya said.
+
+"And a public post-mortem."
+
+## What they built, in the following week
+
+Priya wrote the **circuit breaker**: a little library that wrapped every call from post-service to notifications-service. It watched the error rate over a rolling thirty-second window. Twenty percent errors tripped the breaker open; for the next sixty seconds, calls to notifications would fail fast without touching the service at all. Then it would go *half-open*, let a trickle of traffic through, and either close (if the trickle succeeded) or open again (if not).
+
+If this had existed on Tuesday night, the first dozen deserialization errors would have tripped the breaker. For the rest of the outage, post-service would have called a function that returned *nope, notifications is broken, move on*, and users would have noticed nothing at all except that they weren't getting a few notifications about mentions. A boring failure. The kind of failure Maya wanted.
+
+She paired with Priya for an afternoon on the pool split. Everything inter-service now had its own connection pool — a **bulkhead**, in the vocabulary — so a saturated pool could not drown its neighbors. Critical paths (writes, auth, timeline reads) got a fat pool. Background work (notifications, analytics, search indexing) got a thin one. If notifications saturated its thin pool tomorrow, that pool stayed thin and the critical pool stayed healthy.
+
+Maya herself audited the retries. She found seventeen of them in the codebase. Four were infinite. Six retried on 400-series errors (which would never succeed on retry). All of them got the same new policy: three attempts maximum, exponential backoff of 100ms / 300ms / 900ms with ±30% jitter, never retry a 4xx, back off when the breaker was open. She sent a pull request titled *No more retries that think they live forever*.
+
+The four-signals dashboard went up on Thursday. Request rate. Error rate. Latency p99. Saturation. One row per service. Any cell that was red paged the on-call engineer. The next similar incident — there was one, four months later — surfaced in ninety seconds and never reached a user.
+
+**The post-mortem.** Maya wrote it herself. She posted it on the Chirp blog the following Monday morning. It said, in the first paragraph, *A post we deployed Tuesday afternoon caused a twelve-minute outage. During the outage, no new posts could be published. Here is what happened, in full, and what we are doing about it.* Three hundred people commented on the HN discussion. An engineer named Darius, two years senior to anyone on the Chirp team, applied that Friday. In the cover-letter field he wrote: *because you write real post-mortems.* They hired him three weeks later.
+
+Maya thought about the moment at the kitchen counter sometimes afterward, when she had sat there in her hoodie and looked at the drained queue and realized, very clearly, that *posts should never have been able to care whether notifications worked*. She wrote it on a Post-it and stuck it to her monitor. *If this fails, what fails with it?* She asked it of every new service for the next year. Most of the time the answer was *nothing,* which was the whole point.
+
+## The topics that fixed this
+
+- **[Circuit breaker](/topic/circuit-breaker)** — the state machine that turns a dying dependency into a boring failure.
+- **[Bulkhead isolation](/topic/bulkhead-isolation)** — one feature's exhaustion should never drown the one next to it.
+- **[Retry patterns](/topic/retry-patterns)** — three attempts max, jitter, never on 4xx, defer to the breaker.
+- **[Observability — golden signals](/topic/observability-golden-signals)** — the four numbers Priya didn't have, and that Maya didn't let herself not-have again.
+
+**What broke next**: the Postgres primary started groaning under its own weight, and Priya said the word *shard* for the first time.

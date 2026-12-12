@@ -1,0 +1,166 @@
+---
+slug: push-notifications
+title: Push Notifications Architecture
+level: HLD
+difficulty: Beginner
+tags: [messaging, mobile, fan-out]
+prerequisites: [event-driven-architecture]
+summary: APNs, FCM, batching, dedup, user preferences, delivery receipts. The subsystem that gets thrown together in a sprint and hits scale problems within a year.
+nextLevel:
+  - fan-out-write-vs-read
+  - rate-limiter-token-bucket
+---
+
+## Why it's its own system
+
+A notification is not an email. It's:
+- **Time-sensitive** — a late notification is worse than no notification.
+- **Multi-provider** — iOS (APNs), Android (FCM), web (WebPush), SMS (Twilio), email (SES).
+- **Rate-limited by vendors** — APNs and FCM have strict per-sender ceilings.
+- **Device-specific** — one user has multiple devices; each has a push token; tokens expire.
+- **User-governed** — preferences, DND, categories, opt-outs.
+- **Observable** — you need delivery receipts, open rates, A/B testing.
+
+Wiring this through a "generic queue" always goes wrong around month 3.
+
+## Architecture
+
+```
+┌──────────────┐                    ┌───────────────────┐
+│ Trigger      │  publishes event   │ Notification      │
+│ (any service)│ ─────────────────► │ ingestion         │
+└──────────────┘                    └─────────┬─────────┘
+                                              │
+                            ┌─────────────────┴─────────────────┐
+                            ▼                                   ▼
+                  ┌─────────────────┐                ┌─────────────────┐
+                  │ Policy engine   │                │ User preferences│
+                  │ (dedup, rate    │◄──────────────►│ (opt-out, DND,  │
+                  │  limit, DND)    │                │  categories)    │
+                  └────────┬────────┘                └─────────────────┘
+                           │ approved events
+                           ▼
+                  ┌─────────────────┐
+                  │ Template +      │
+                  │ personalization │
+                  └────────┬────────┘
+                           │
+                           ▼
+                  ┌─────────────────┐
+                  │ Channel router  │
+                  └────┬────┬───────┘
+                       │    │
+             ┌─────────┘    └──────────┐
+             ▼                          ▼
+      ┌──────────┐              ┌──────────┐
+      │ APNs     │              │ FCM      │
+      │ workers  │              │ workers  │
+      └────┬─────┘              └────┬─────┘
+           │                          │
+           ▼                          ▼
+      APNs provider API         FCM provider API
+```
+
+Key separations:
+- **Ingestion vs delivery** — triggering services don't talk to APNs directly.
+- **Policy vs templating** — "should we send this?" is separate from "what does it say?"
+- **Per-channel workers** — each with its own rate limiter and connection pool.
+
+## Device token management
+
+Every device has a push token issued by its OS. Tokens:
+- Can expire (user reinstalls, OS version upgrade).
+- Must be refreshed on app launch.
+- Should be stored keyed by `(user_id, device_id)`.
+- Must be deleted when APNs/FCM return "unregistered" responses.
+
+Stale tokens waste provider quota and generate error metrics. A background job culls tokens reported bad.
+
+## Delivery semantics
+
+Notifications are inherently at-most-once-sometimes. Networks drop. Devices are offline. APNs may defer or drop messages if the device is idle.
+
+- **Request → ack from APNs/FCM** — "we accepted the message." Not "the user saw it."
+- **Delivery receipt** (via APNs HTTP/2 streaming, FCM Instance ID API) — "we delivered to the device."
+- **Open / click tracking** — only on user action.
+
+Build dashboards at each level. The gap between "sent" and "delivered" and "opened" is where problems hide.
+
+## Rate limits
+
+Every provider has limits:
+- **APNs**: ~1000 notifications/sec per topic per client, HTTP/2 multiplexed.
+- **FCM**: ~1000 messages/sec per project by default, higher on quota increase.
+- **Hard caps**: exceed them and the provider returns 429 or throttles — delivery degrades silently.
+
+Apply [token bucket](/topic/rate-limiter-token-bucket) per provider per worker. Pipeline to the provider using HTTP/2 multiplexing for throughput.
+
+## Fan-out at scale
+
+Big broadcast notifications (breaking news, promotional) target millions of users simultaneously. Patterns:
+
+- **Pre-generate recipient list** in a job, write to a queue.
+- **Per-user workers** process one recipient at a time, apply per-user preferences, hand to channel router.
+- **Provider workers** batch into HTTP/2 streams.
+- **Backpressure** at every stage; drop expired notifications (a "breaking news" notification 10 minutes late is useless).
+
+Design for the cold-start-and-peak pattern: huge burst, then idle. Workers should scale aggressively up and quickly back down.
+
+## Deduplication
+
+Same event, multiple triggers. Same notification, multiple retries. Dedup by `(user_id, notification_type, logical_id)` with a TTL (hours to a day).
+
+Without it, users get spammed and your opt-out rate climbs.
+
+## Smart delivery
+
+Not every notification is urgent. Categories:
+- **Transactional** (payment received, order shipped) — immediate.
+- **Time-sensitive** (ride arriving, meeting starting) — within seconds.
+- **Marketing / engagement** — can wait; batch; send in the user's local morning.
+- **Digest** — collect multiple events, send one summary.
+
+Routing decisions depend on category, user preferences, and historical engagement. ML-driven "best time to send" is standard in large consumer apps.
+
+## Preferences and DND
+
+Per user:
+- Global on/off.
+- Category toggles (promotions, alerts, chat).
+- Quiet hours (no notifications 10pm-7am local time).
+- Per-channel mute (chat muted on mobile but not web).
+
+Store in a well-indexed preferences service. Policy engine consults it before every send. DND violation = user opt-out = permanent churn.
+
+## Observability
+
+Per channel, per category, per hour:
+- Send rate, ack rate, deliver rate, open rate.
+- Error rate by provider error code.
+- Token invalidation rate (growing = token refresh pipeline broken).
+- P99 latency from trigger to delivery.
+
+Push notification regressions are user-visible within minutes. The alerting bar is high.
+
+<ProsCons
+  pros={[
+    "Dedicated notification service decouples triggering services from provider quirks.",
+    "Policy engine centralizes dedup, rate limit, DND — one place to fix one problem.",
+    "Per-provider workers let you optimize each (HTTP/2 multiplexing for APNs, batching for FCM).",
+    "Preferences service respects user autonomy, reducing opt-outs and compliance risk.",
+  ]}
+  cons={[
+    "Hand-rolled push stacks accumulate corner cases forever — vendors (OneSignal, Braze, Airship) exist for a reason.",
+    "APNs/FCM quirks change; keeping up with provider updates is ongoing work.",
+    "Delivery receipts are best-effort; metrics never perfectly reflect user-perceived delivery.",
+    "Policy engine complexity grows: preferences × categories × channels × DND × compliance = many branches.",
+  ]}
+  realWorld="Uber's push notification system handles ~1B pushes/day across trips, promotions, and system messages. Slack's notification pipeline manages message-to-push routing with ML-ranked importance — not every mention becomes a push. Braze and OneSignal are the commercial options; most mid-size apps use them rather than build. iOS's silent push + background wake-up is a whole subdomain few get right."
+/>
+
+## Interview pitfalls
+
+- Treating it as 'queue → APNs.' Dedup, preferences, DND, per-provider workers are all required.
+- Ignoring token management. Stale tokens eat provider quota.
+- No rate limiting against providers. Burst → 429s → delivery degradation.
+- Treating all notifications as urgent. Marketing at 2 am = uninstall.

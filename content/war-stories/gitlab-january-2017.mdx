@@ -1,0 +1,62 @@
+---
+slug: gitlab-january-2017
+title: GitLab — 300 GB of data deleted in a wrong-window moment
+date: 2017-01-31
+company: GitLab
+impact: 6 hours of production DB data lost. Roughly 5,000 projects, 5,000 comments, 700 new user accounts gone. GitLab.com down for ~18 hours while restoring from a 6-hour-old backup.
+summary: A tired engineer, trying to clean up a lagging DB replica, ran `rm -rf` on the wrong server. Five backup systems existed. All five had silently failed.
+preventedBy:
+  - idempotent-consumer
+tags: [backup, human-error, change-management, replication]
+---
+
+## What happened
+
+GitLab's PostgreSQL primary had been struggling under increased load. One of its replicas had fallen behind by several seconds. Engineer YP (identified publicly by his GitLab handle) was trying to resynchronize the replica.
+
+At ~23:00 UTC, after a long day's work, YP realized he had been executing commands on the primary database rather than the replica. He ran `rm -rf /var/opt/gitlab/postgresql/data/*` — intending to clean the replica's data directory so it could restart with a fresh copy — on the primary.
+
+Within seconds, the primary database's data directory contained 4.5 GB of files instead of 300 GB. YP aborted immediately, but the damage was done.
+
+Then came the backup horror show:
+
+- **Backup system 1 (pg_dump):** Running the wrong PostgreSQL version. Dumps had been silently failing for months.
+- **Backup system 2 (disk snapshots):** Not enabled on the production DB server (only on others).
+- **Backup system 3 (LVM snapshots):** Last snapshot was 6 hours old. Only worked because YP had manually taken one that afternoon while debugging.
+- **Backup system 4 (Azure disk snapshots):** Not enabled.
+- **Backup system 5 (S3 upload of pg_dump):** The bucket was empty. Uploads had never worked.
+
+Only the manual 6-hour-old LVM snapshot saved the day. Restore took ~18 hours.
+
+## Why it broke
+
+1. **No safety guard on destructive commands.** `rm -rf` on a production DB has no undo. The tooling didn't require confirmation, didn't warn based on host role, didn't block execution outside of maintenance windows.
+2. **SSH sessions to multiple hosts looked identical.** The terminal prompt and tmux window did not visually distinguish primary from replica. Human brain + late hours = tragedy.
+3. **Multiple backup systems all silently broken.** The hardest lesson: *untested backups are not backups*. Five systems existed; none had been verified to actually restore data in months.
+4. **Monitoring didn't surface silent backup failures.** The alerting assumed backups-succeeded was the default state; failures were logged but didn't page anyone.
+
+## What would have prevented it
+
+- **Immutable production DB.** Writes only through replication protocols and controlled admin paths. No one SSHes into the primary. No one has shell access that can run `rm`.
+- **Visual distinction between environments.** Red terminal background for production. `PS1` that screams the hostname and role. Window title in tmux. Small things that save careers.
+- **Confirmation for destructive ops.** `rm` on a directory with > 1 GB of data on a production host should refuse without a second engineer's co-sign.
+- **Automated backup verification.** Daily, a job restores the latest backup to a scratch server and runs integrity checks. If the restore fails, page the oncall. **Five backup systems silently failing is the actual failure.**
+- **Shorter RPO through streaming replication + archiving.** Postgres WAL archiving to S3 gives near-zero RPO if integrated correctly. GitLab's 6-hour RPO was not acceptable for a data-persistence product in 2017 and definitely isn't now.
+
+## The interview lesson
+
+Backups you never restore are a fiction. Before claiming "we have backups," answer:
+
+1. When was the last successful restore from this backup?
+2. How long did the restore take?
+3. What's the RPO (how much data do you lose)?
+4. Is the backup itself monitored? Does a failure page?
+5. Does the backup live outside the failure domain? (If your DB region dies, are your backups there?)
+
+Pair with the human-factors lessons:
+
+1. No single engineer should be able to cause an unrecoverable outage. Co-signing, dry-run modes, canaries for ops as much as for deploys.
+2. Visual cues for production matter. Red is red for a reason.
+3. Tired engineers make irreversible mistakes. Don't do risky maintenance at 11pm.
+
+GitLab's post-mortem was unusually open — they published the full timeline publicly within days. The industry benefited; most of modern "backup verification" tooling traces back to this incident.

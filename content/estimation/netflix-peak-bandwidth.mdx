@@ -1,0 +1,25 @@
+---
+slug: netflix-peak-bandwidth
+title: Netflix — peak streaming bandwidth
+prompt: Netflix has ~270M subscribers. At peak hour (8pm local time in a major region), assume 15% of subscribers in the region are watching simultaneously. Average stream is 1080p at ~5 Mbps. Consider the US alone (~85M subs). Estimate peak US streaming egress in Tbps.
+expectedRange: 50-100 Tbps US peak
+category: bandwidth
+hints:
+  - Concurrent viewers × average bitrate.
+  - Peak-hour % is a rough signal of concurrency.
+---
+
+## Reference working
+
+- US subscribers: ~85M
+- Concurrent at 8pm peak: 85M × 0.15 = **~13M concurrent streams**
+- Average bitrate: 5 Mbps (mix of SD, HD, 4K)
+- Aggregate bandwidth: 13M × 5 Mbps = **~65 Tbps US peak**
+- Globally (sum of regional peaks spread across time zones): ~200-300 Tbps
+
+## What strong answers add
+
+- Why Netflix built Open Connect: 65 Tbps through tier-1 transit would cost **hundreds of millions per month** in bandwidth. Putting caches *inside* ISP networks drops transit cost to nearly zero.
+- 4K streams (25 Mbps) are becoming a larger share; peak bandwidth continues to grow faster than subscriber count.
+- During a major original premiere (Stranger Things, Squid Game), US peak can spike to 1.5-2× normal in the first 24 hours. Pre-provisioning matters.
+- Compare: total US residential internet capacity at peak is ~400 Tbps. Netflix alone can be 15-20% of it.

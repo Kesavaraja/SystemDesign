@@ -1,0 +1,88 @@
+---
+slug: change-data-capture
+title: Change Data Capture (CDC)
+level: HLD
+difficulty: Intermediate
+tags: [replication, streaming, integration]
+prerequisites: [event-driven-architecture]
+summary: Read the database's own log as a stream. The cheapest way to ship every write to every downstream system without touching application code.
+nextLevel:
+  - event-sourcing
+  - outbox-pattern
+---
+
+## The two kinds of CDC
+
+**Log-based CDC** reads the DB's write-ahead log (WAL in Postgres, binlog in MySQL, oplog in Mongo). Every committed write becomes an event. The DB does the hard work; you consume.
+
+**Trigger-based CDC** installs a trigger on each table that writes to an audit/outbox table on every INSERT/UPDATE/DELETE. You then stream that table.
+
+Log-based wins on almost every axis — no application code change, no write amplification, no missed events. Trigger-based is the fallback when the DB doesn't expose its log (looking at you, legacy Oracle without GoldenGate).
+
+## What you get out
+
+A stream of events with:
+- **Operation**: `c` (create), `u` (update), `d` (delete), `r` (read — for snapshots).
+- **Before image**: row state before the change (if configured).
+- **After image**: row state after.
+- **Metadata**: transaction id, LSN/offset, timestamp, source table.
+
+Debezium's Kafka Connect format is the de facto standard:
+
+```json
+{
+  "op": "u",
+  "ts_ms": 1733520000000,
+  "before": { "id": 42, "balance": 100 },
+  "after":  { "id": 42, "balance": 150 },
+  "source": { "db": "payments", "table": "accounts", "lsn": 24680 }
+}
+```
+
+## Where CDC pays off
+
+- **Cache invalidation.** DB change → event → delete cache key. No more invalidation bugs from forgotten code paths.
+- **Search index sync.** Postgres → Debezium → Kafka → Elasticsearch. The index is always eventually consistent with the source of truth.
+- **Data warehouse replication.** Fivetran, Airbyte, Stitch — all CDC under the hood.
+- **Service decoupling.** The monolith stays unchanged; new services subscribe to the stream.
+- **Audit log.** Every change, immutable, queryable.
+
+## Where it breaks
+
+- **Schema changes.** Add a column, every downstream consumer sees a new field. Removing a column breaks them. Treat schemas like public APIs — version them.
+- **Large transactions.** A single `UPDATE ... WHERE user_id IN (...)` that touches 10M rows produces 10M events, atomically. Downstream chokes.
+- **Hard deletes and GDPR.** CDC streams forever; a delete event is also PII leakage. Set tombstone compaction + short retention on sensitive tables.
+- **Replay for correctness.** CDC gives you a snapshot (`r` events from an initial read) plus the tail — but if the connector falls behind and the WAL is pruned, you lose events. Set generous WAL retention.
+
+## CDC vs outbox vs dual-write
+
+| | Transactional? | App change? | At-least-once? | Reorders? |
+|---|---|---|---|---|
+| **Dual-write** (write DB + write Kafka) | ❌ | ✅ | No (either can fail) | Possible |
+| **[Outbox](/topic/outbox-pattern)** | ✅ | ✅ | ✅ | No |
+| **CDC** | ✅ (reads committed log) | ❌ | ✅ | No |
+
+CDC is outbox without the application-level discipline. The tradeoff: you give up the ability to emit *domain events* (which the app knows) and get *data events* (which the DB knows). Pair them: use outbox for domain events, CDC for data mirroring.
+
+<ProsCons
+  pros={[
+    "Zero application code changes — the DB does the work.",
+    "At-least-once delivery backed by the DB's own durability guarantees.",
+    "Preserves commit order per table (and per transaction with careful config).",
+    "The cheapest way to ship a legacy database's state into a modern streaming platform.",
+  ]}
+  cons={[
+    "Schema coupling — downstream consumers break when a column drops or changes type.",
+    "Large batch transactions produce bursts that downstream must absorb.",
+    "WAL retention is now a correctness concern, not just a backup concern.",
+    "Debezium is operationally non-trivial — connector restarts, offset storage, snapshotting all need babysitting.",
+  ]}
+  realWorld="Netflix's data platform runs CDC on thousands of RDS instances via Debezium → Kafka → S3/Iceberg. The Studio platform uses CDC from Postgres to keep Elasticsearch search indexes ~2s behind the source of truth. Shopify used CDC during their 2020 shard-split migration to backfill the new shards from the old ones without downtime."
+/>
+
+## Interview pitfalls
+
+- Confusing CDC with triggers. Log-based CDC doesn't run in the write path, triggers do.
+- Treating CDC events as domain events. They are *data* events — "balance changed from 100 to 150" is not "payment processed."
+- Not planning for schema evolution. The first `ALTER TABLE ADD COLUMN` will take you down if consumers aren't tolerant.
+- Assuming exactly-once. Downstream must be idempotent — same as [outbox](/topic/outbox-pattern), same as any streaming pipeline.

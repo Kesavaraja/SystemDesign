@@ -1,0 +1,25 @@
+---
+slug: stripe-idempotency-store
+title: Stripe — idempotency key store size
+prompt: Stripe handles ~2000 API writes/sec at peak (across charges, refunds, customer updates). Each write carries an idempotency key, and the response is cached for 24 hours. Average cached response is ~2 KB (headers + body). Estimate the idempotency store size at steady state, and the writes/sec it must sustain.
+expectedRange: 300-500 GB steady state
+category: storage
+hints:
+  - Keys retained for 24h.
+  - Size = write rate × retention × response size.
+---
+
+## Reference working
+
+- Writes/day: 2000 × 86400 ≈ **170M writes/day** peak
+- Keys retained 24h → **~170M keys in the store at steady state**
+- Per-key size: 2 KB value + ~200 B metadata = ~2.2 KB
+- Total: 170M × 2.2 KB = **~375 GB**
+- Writes/sec: 2000 — plus 2000 reads/sec for the dedup check that goes with each write
+
+## What strong answers add
+
+- Store must be transactionally linked to the primary DB for correctness (the dedup check and the actual operation must happen atomically). Postgres with the idempotency store as a separate table, or Redis with a 2PC-style coordination, or a dedicated row-locked table.
+- Hot keys appear when a client retries aggressively — a single idempotency key might see hundreds of retries in a minute. Local SDK caching helps; server-side dedup is still needed.
+- Retention of 24h is a tradeoff: longer = more memory but better safety net for slow retries (mobile clients); shorter = less memory but risk of accidental duplicate charges after long delays.
+- Average 2 KB response is conservative — error responses with stack traces or complex object serializations can hit 20 KB. Cap and truncate rather than store unbounded.

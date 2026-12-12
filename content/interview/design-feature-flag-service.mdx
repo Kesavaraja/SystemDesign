@@ -1,0 +1,135 @@
+---
+slug: design-feature-flag-service
+title: Design a feature flag service
+prompt: Design a feature-flag platform like LaunchDarkly. Developers define flags with targeting rules, apps call `isEnabled("flag_key", user)` on every request, changes propagate within seconds, evaluation is sub-millisecond. 10k customer accounts, 1M flag evaluations/second across all customers.
+summary: The read path must be local to apps. The control plane distributes rules. The twist is doing all of this with a convincing audit log and no customer stepping on another.
+references:
+  - feature-flags
+  - caching-strategies
+  - event-driven-architecture
+  - sync-vs-async-communication
+rubric:
+  - SDK caches rules locally — evaluation is in-process, not an RPC.
+  - Changes propagate via streaming (SSE / long-poll), not polling.
+  - Multi-tenant isolation at every layer.
+  - Audit log and rollback as first-class features.
+  - Experimentation (A/B) is noted as a related but separate system.
+  - Addressed what happens when the control plane is down.
+---
+
+## Numbers first
+
+- 10k customer accounts, median 500 flags per account = **5M flags**.
+- 1M flag evaluations/sec across all customers at peak.
+- Config updates: ~100/min across the system (people editing flags).
+- Rules propagation target: < 5 seconds p99 from edit to effect.
+
+Flag *evaluation* is the hot path and must be sub-millisecond. Rule *distribution* is the cold path and can be seconds.
+
+## Architecture
+
+```
+┌──────────────┐     ┌──────────────────────────┐     ┌──────────────┐
+│ Dashboard /  │────►│ Control-plane API        │────►│ Config store │
+│ API          │     │ (CRUD rules)             │     │ (Postgres)   │
+└──────────────┘     └────────┬─────────────────┘     └──────┬───────┘
+                              │                              │
+                              │ emit change event            │
+                              ▼                              │
+                     ┌──────────────────┐                    │
+                     │ Fan-out service  │ ◄──────────────────┘
+                     │ (SSE/long-poll)  │
+                     └────────┬─────────┘
+                              │
+     push rule snapshot per customer
+                              │
+     ┌────────────────────────┼────────────────────────┐
+     ▼                        ▼                        ▼
+┌──────────┐             ┌──────────┐             ┌──────────┐
+│ Customer │             │ Customer │             │ Customer │
+│ app      │             │ app      │             │ app      │
+│ + SDK    │             │ + SDK    │             │ + SDK    │
+└──────────┘             └──────────┘             └──────────┘
+```
+
+Three services, one SDK:
+- **Control-plane API** — CRUD on flags, segments, rules. Writes to Postgres. Emits events.
+- **Fan-out service** — maintains a WebSocket/SSE/long-poll connection to every customer app. Pushes rule changes.
+- **SDK** — runs in the customer's app. Caches rules locally. Evaluates in-process.
+
+The customer app never makes a network call per flag check. That's the whole trick.
+
+## SDK evaluation
+
+```ts
+const flags = new FlagClient({ sdkKey, pollInterval: 30 })  // seconds, as fallback
+
+if (flags.isEnabled('payments_v2', { userId, country, plan })) {
+  return paymentsV2(order)
+}
+```
+
+The check is:
+1. Look up `payments_v2` rules in local memory.
+2. Evaluate rules against the context: targeting, segments, percentage rollout.
+3. Return bool (or variant string).
+
+~500 nanoseconds. No network. No disk.
+
+## Rules distribution
+
+- SDK opens a persistent connection to fan-out service on startup.
+- SDK gets a full rule snapshot on connect.
+- Updates stream as delta messages: "flag X version 42 updated to..."
+- Keepalive every 30s. Fallback polling every 30-60s if the connection drops.
+
+**Scale**: 10k customers × say 100 app instances each = 1M concurrent connections. Shard fan-out by customer id; each shard handles ~10k connections.
+
+## Multi-tenancy
+
+- **Isolation**. Customer A's bad rules must never affect customer B. Separate Postgres schemas per customer, or a shared schema with `customer_id` on every row (the usual pragmatic choice — see [sharding strategies](/topic/sharding-strategies)).
+- **Rate limits per customer** on control-plane writes. Prevents one bad admin from DOSing the fan-out service.
+- **Quota per customer** on flag count, rule complexity, events-per-second.
+
+## Rollout stickiness
+
+The percentage rollout is percentage-of-users. If a user is in the 10% that got v2 at 09:00, they must still be in the 10% at 09:05. Flapping = bugs.
+
+```ts
+function bucket(userId: string, flagKey: string): number {
+  return hash(userId + ':' + flagKey) % 100
+}
+
+isEnabled = bucket < percentage
+```
+
+Hash includes `flagKey` so two independent flags at 50% don't put the same users in both arms.
+
+## Audit log
+
+Every write: who, when, what changed, from what to what. Append-only. Retained for years for compliance. Postgres is fine for the volume (~1M entries/customer/year max).
+
+Rollback = a new write that reverts to a previous version. Never mutate past versions.
+
+## When the control plane is down
+
+Customer apps must keep working. SDKs:
+- Use the last-known rules (cached locally, even on disk for cold start resilience).
+- Log that they're using stale rules.
+- Reconnect with exponential backoff.
+
+The fan-out service and control-plane API are separate so a control-plane outage doesn't disconnect SDKs; they keep running on cached rules. The reverse is also true.
+
+## What I'd flag as risks
+
+- **Kill switches must evaluate always.** For ops-flags used during incidents, SDKs should never return a stale value during the first few hundred ms of startup; blocking on first-load is sometimes the right call for critical paths.
+- **Flag growth.** Customers accumulate flags forever; auto-archive stale ones, offer bulk deletion.
+- **Experiment analytics vs flags.** A/B assignment uses flag primitives, but the stats pipeline is a separate product. Don't try to serve both from the same code path.
+- **Clock drift.** If an SDK's clock is wrong, scheduled rule changes (`enable at 2026-12-10 00:00 UTC`) fire early. Use server-provided time or guard with reconnect sync.
+
+## Interview pitfalls
+
+- RPC per flag check. The latency is 100× too high.
+- Polling only. Ten-second lag is user-visible; push is the standard.
+- Single-tenant design extended with a `customer_id` column. Fine for tiny scale; isolation gaps surface at any size.
+- No story for 'what if the service is down.' Apps must keep serving traffic.

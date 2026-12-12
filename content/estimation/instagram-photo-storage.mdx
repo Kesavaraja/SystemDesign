@@ -1,0 +1,25 @@
+---
+slug: instagram-photo-storage
+title: Instagram photo storage — one year
+prompt: Instagram has ~500M DAU. Each user uploads ~2 photos/day on average. Average photo is 3 MB before compression, 500 KB after compression and resizing. Estimate storage needed for one year, assuming all photos kept. Include replication for durability.
+expectedRange: 250-600 PB
+category: storage
+hints:
+  - Think writes per day, then per year.
+  - Instagram stores multiple sizes. Simplify — assume 500 KB average over all variants.
+  - Replication factor of 3 is standard for durability.
+---
+
+## Reference working
+
+- Daily writes: 500M DAU × 2 photos = **1B photos/day**
+- Per year: 1B × 365 ≈ **365B photos/year**
+- Storage per photo (after resize, including multiple variants): **~500 KB**
+- Raw yearly storage: 365B × 500 KB = 365B × 5×10⁵ B = **~180 PB**
+- With 3× replication: **~540 PB**
+
+## What strong answers add
+
+- Note that cold storage tiers (older photos accessed rarely) can use lower replication or erasure coding, so **~540 PB is the ceiling** — real cost is lower.
+- Separate the hot tier (last 30 days, served at p99 < 100ms) from cold.
+- Flag that CDN caching reduces storage read load but not write load.

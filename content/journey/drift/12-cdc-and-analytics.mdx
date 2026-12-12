@@ -1,0 +1,126 @@
+---
+slug: cdc-and-analytics
+journey: drift
+part: 12
+title: How CDC and Kafka gave Drift a real-time analytics pipeline
+chirpMoment: Year 3.5. The finance team wants to retrain the fraud model on the last 90 days of rides. The warehouse they use has a 6-hour lag; by the time the model sees a bad transaction, the money is gone. The pipeline needs to move from nightly batch to real-time stream.
+topic: change-data-capture
+topics: [change-data-capture, event-driven-architecture, message-broker-comparison, outbox-pattern, idempotent-consumer]
+---
+
+The last incident of the year happened on a Tuesday, which Arjun thought was fitting. Tuesdays had always been bad for Drift.
+
+Devika from the fraud team walked into the War Room at 10:14 AM and did not sit down. She stayed standing against the glass wall. The posture, Arjun had learned, meant she wanted something.
+
+"The fraud model is six hours behind reality," she said. "I'm retraining it on the last ninety days. But by the time a bad transaction reaches my model, the money is out. I need near-real-time."
+
+Arjun looked at the whiteboard behind her, which had the architecture of Drift's current analytics pipeline. It had been drawn by Rhea, now a senior engineer, four months earlier. The drawing was honest to the point of being insulting. Fourteen separate nightly batch jobs read from various production Postgres shards, aggregated in Python scripts of varying quality, and dumped CSVs into the warehouse. Each job owned by a different team. Each job breaking a different week.
+
+The warehouse's freshness number was six hours in the best case. It had been eighteen hours three weeks ago when a schema change in the driver service silently broke four of the fourteen jobs.
+
+"Six hours is bad," Arjun said.
+
+"Six hours is useless. By the time the model catches a stolen card, the card is at ten merchants."
+
+Priya, who had been reading on her laptop at the other end of the table and pretending not to listen, said: "We're going to CDC the production shards."
+
+Devika said, "That means?"
+
+Priya came up to the whiteboard and drew it. Change Data Capture — Debezium reading the Postgres write-ahead log, emitting every INSERT, UPDATE, and DELETE as an event, published to Kafka, consumed by analytics without ever touching the production DB. See **[change data capture](/topic/change-data-capture)**.
+
+"And instead of fourteen batch jobs stealing cycles from production, you get fourteen Kafka consumers, subscribing to the topics they need. Your fraud model becomes a stream processor on the `payments.charge_attempted` topic. Latency goes from six hours to seconds."
+
+Devika did sit down this time. "How long to build?"
+
+"Six weeks," Priya said. "Maybe eight."
+
+"Do it."
+
+---
+
+**The deployment.** Debezium ran as a sidecar process on every Postgres shard. Mumbai's primaries, Dubai's, Jakarta's — each one streamed its WAL into a region-local Kafka cluster. The topics were named by the shape Priya had always wanted:
+
+```
+rides.inserted           rides.updated           rides.completed
+drivers.inserted         drivers.updated         drivers.status_changed
+payments.charge_attempted  payments.charge_succeeded  payments.charge_failed
+```
+
+The fourteen nightly jobs became fourteen Kafka consumers. The job that computed driver earnings ran continuously now, updating the earnings ledger seconds after the ride completed. The one that watched for payment fraud, Devika's, ran sub-second. The one that computed weekly revenue reports became a windowed stream over the `payments.charge_succeeded` topic and no longer woke up any human being at midnight.
+
+Production DBs stopped getting hammered by analytics. The nightly maintenance windows, which had been a two-hour affair of carefully staggering batch jobs so they didn't saturate the read replicas, became forty-minute affairs of just the actual Postgres maintenance.
+
+---
+
+**The broker choice.** Priya had walked the team through the decision on day one. She drew a four-column comparison on the whiteboard: Kafka, Pulsar, SQS, RabbitMQ. See **[message broker comparison](/topic/message-broker-comparison)**.
+
+"What matters for us," she said, pointing at each row.
+
+**Retention and replay.** New consumer wants ninety days of history? Just read from an older Kafka offset. "Non-negotiable," she said. "Analytics is a replay problem."
+
+**Fan-out.** Dozens of consumers per topic, growing. Kafka's broker model handled it cleanly. SQS didn't.
+
+**Ordering per partition.** Payment events needed to be ordered within an account. Kafka's per-partition ordering was exactly the guarantee.
+
+**Operational maturity.** Managed Kafka (AWS MSK) existed and worked. Running Pulsar from scratch did not appeal to anyone in the room.
+
+Kafka won. The team had opinions about the loss, but nobody fought for Pulsar hard enough.
+
+---
+
+**The outbox, still.** The ride-service also published business events directly. Not the raw row-level CDC events, but higher-level ones — `ride_completed` with the final fare, the driver's net earnings, the rating. Both shapes were useful. They were not the same thing.
+
+For business events, Drift kept the **[outbox pattern](/topic/outbox-pattern)** they had introduced during the double-charge crisis in year 1.25. Each service that published semantic events wrote to an `outbox` table in the same transaction as its state change. A Debezium relay tailed the outbox table and published to Kafka. CDC on the outbox itself made the pipeline uniform: all events, raw or semantic, flowed through the same transport.
+
+The ride-service's dual-write problem — the one Arjun had noticed by accident at 1 AM three years ago — stayed solved.
+
+---
+
+**The consumer discipline.** Kafka delivered at-least-once. Every consumer wrote code that assumed duplicates. The fraud detector. The hourly-revenue aggregator. The driver-payouts generator. Each kept a `processed_events` table and checked `event_id` before applying side effects. See **[idempotent consumer](/topic/idempotent-consumer)**.
+
+Replay from the start of a topic became a normal operation. Add a new column to an analytics table? Replay the last thirty days. Fraud model needs retraining? Replay everything. The fraud team ran replays every Tuesday afternoon, which felt, Arjun thought, like a small reclamation of the day.
+
+---
+
+**The results, after eight weeks.**
+
+Fraud-detection latency: six hours → under ten seconds.
+Warehouse freshness: next-day → under a minute.
+Production DB load from analytics: eliminated.
+Schema changes: now behind a review process the team actually followed, because breaking a CDC topic broke fourteen downstream teams at once.
+
+Devika sent Priya a bottle of something expensive and a note that said *this is the first week since I joined that I didn't dread Monday morning numbers.* Priya kept the note taped to her monitor, next to a Post-it she had copied from Maya at Chirp, three years earlier, during an incident she had read about and not yet lived through.
+
+*If this fails, what fails with it?*
+
+---
+
+**The retrospective, which is the real end.**
+
+The company Arjun had started in his apartment in Bandra, with forty rickshaw drivers and three SQL lines, was now fourteen hundred engineers and two million rides a day across five countries. **[Event-driven architecture](/topic/event-driven-architecture)** was no longer a buzzword he had been avoiding; it was the connective tissue.
+
+Meera was CEO. She had moved into the role six months ago, quietly, while everyone was focused on Jakarta. She had asked Arjun what he wanted to do. He said *I want to be the CTO. I don't want to be the CEO.* She said *good, because I don't want to be the CTO.*
+
+Suresh had retired the previous spring. He had financed a second car through Drift's partner program, given it to his son, kept doing airport runs for about a year, and then taken a long bus ride home to his village in Karnataka. He sent Meera a photograph at Diwali of himself on a verandah with two grandchildren. In the background of the photograph was a motorbike leaning against a wall. Meera printed the photograph and taped it to the wall of Meeting Room 2, under the old whiteboard drawing that still read *tolerable asymmetries.*
+
+Arjun kept a folder in his home directory called `drift-day-one`. It had one file in it — a Node.js server, `index.js`, 182 lines. One Postgres instance in the connection string. Three SQL lines in the matching function. He opened it sometimes on Saturday mornings with his coffee, scrolled through it, and marveled at how little it was.
+
+It had been the correct engineering decision at that stage. It had failed, loudly and correctly, every time Drift outgrew it. Each failure had taught the team something that was written down now in one of the twelve post-mortems Arjun had collectively authored or edited.
+
+The weekend MVP. Geospatial indexing. Real-time with WebSockets. Distributed locks for the one-ride-one-driver problem. Rate limiters for the API abusers. Hot-key mitigation for the Coldplay night. The saga and idempotency for the double-charge era. Circuit breakers and bulkheads for the day ETA took down Mumbai. Sharding by city when the primary ran out of headroom. SLOs and the four signals when Arjun's attention stopped scaling. Multi-region active-active for Dubai. CDC and Kafka for Devika's fraud model.
+
+Twelve chapters. Twelve problems Drift had not seen coming until it was already inside them. Twelve answers, each painstaking, each boring in the end, each the correct next architecture once the team had earned the right to pay the tax.
+
+*The patterns coming later aren't backwards compatibility hacks,* he had written in a note to himself on day one, which he had then forgotten about for three years and rediscovered while looking for a different file. *They're the taxes we hadn't earned the right to pay yet.*
+
+He had been right about that, at least. Taxes earned, now paid. He closed the folder. He finished his coffee. He left the window open behind him and went downstairs to catch a Drift.
+
+## The topics that fixed this
+
+- **[Change data capture](/topic/change-data-capture)** — reading the WAL, Debezium, the operational realities.
+- **[Event-driven architecture](/topic/event-driven-architecture)** — the shape and the vocabulary.
+- **[Message broker comparison](/topic/message-broker-comparison)** — Kafka vs Pulsar vs SQS vs RabbitMQ, and why Drift chose what it chose.
+- **[Outbox pattern](/topic/outbox-pattern)** — the dual-write problem Drift kept paying respect to.
+- **[Idempotent consumer](/topic/idempotent-consumer)** — the discipline that makes at-least-once delivery safe.
+
+**Drift, four years in.** The architecture was unrecognizable. The company was unrecognizable. The lesson was not.

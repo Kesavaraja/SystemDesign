@@ -1,0 +1,108 @@
+---
+slug: design-google-maps
+title: Design Google Maps
+prompt: Design a global mapping and navigation service. Users search for places, get directions, see live traffic. 2B monthly active users, 1B route requests/day, data must cover every road on earth, routes must reflect current traffic.
+summary: Map tiles at planetary scale, routing over a 100M-node graph, live traffic aggregation, and search over every POI on earth. Four problems, one product.
+references:
+  - geospatial-indexing
+  - cdn-architecture
+  - sharding-strategies
+  - caching-strategies
+rubric:
+  - Treated map rendering, search, routing, and traffic as separate subsystems.
+  - Named the cell system (S2) for indexing.
+  - Addressed route caching for popular OD pairs.
+  - Discussed how live traffic is aggregated from client GPS data.
+  - Sized the routing graph and discussed partitioning it.
+  - Mentioned autocomplete + geocoding separately from search.
+---
+
+## Numbers first
+
+- 2B MAU, 1B route requests/day = **~12k requests/sec** average, 50k peak.
+- Map tile serves: ~1 M tiles/sec globally, mostly CDN hits.
+- Road network: ~200M nodes, ~500M edges globally.
+- POIs: ~500M worldwide.
+- Live traffic signals: 500M devices sharing GPS → **millions of pings/sec**.
+
+The routing graph is the interesting scale challenge. The rest is CDN math.
+
+## Four subsystems
+
+| Subsystem | Workload | Primary tech |
+|---|---|---|
+| Map tiles | Static-ish; serve to clients | CDN + pre-rendered PNG/vector |
+| Search + geocoding | Query-heavy, text-to-location | Inverted index, FST for autocomplete |
+| Routing | Graph traversal, needs traffic | Partitioned graph, contraction hierarchies |
+| Traffic | Streaming aggregation | Kafka → stream processor → routing feature |
+
+## Map tiles
+
+- Pre-rendered at zoom levels 0–20 (zoom 0 = whole earth, zoom 20 = ~1m per pixel).
+- Tile = 256×256 PNG or vector tile at `(zoom, x, y)`.
+- Number of tiles grows 4× per zoom level: at zoom 18 there are ~70B tiles globally. Most are rarely accessed (middle of the ocean, remote deserts).
+- Serve from CDN. Origin stores all tiles in object storage; CDN caches by access pattern. Hit rate > 99%.
+
+Vector tiles (more modern) are smaller and client-rendered — same quantities, less bandwidth.
+
+## Search and geocoding
+
+Two directions:
+- **Geocoding** (address → lat/lon). Autocomplete as user types. Backed by FST or trie over normalized place names.
+- **Reverse geocoding** (lat/lon → address). S2-cell lookup + spatial index.
+- **POI search** ("coffee near me"). Elastic-style index + geo filter.
+
+Index sharded by region. US-East users mostly hit US-East shards.
+
+## The routing graph
+
+Represent road network as a graph:
+- Nodes = intersections.
+- Edges = road segments with weight = traversal time (depends on speed limit + traffic).
+
+Dijkstra's on 200M nodes = too slow (seconds). Techniques:
+
+- **Contraction Hierarchies (CH).** Precompute shortcuts; at query time, a bidirectional search runs in milliseconds. Used by OSRM.
+- **Customizable Route Planning (CRP).** Google's approach — multi-level graph with precomputed overlays. Updates traffic weights by swapping overlays rather than recomputing CH.
+- **Multi-level partition.** Country → region → city → neighborhood graph. Long-distance routes use higher levels; local routes use lower levels.
+
+For any route A→B:
+1. Snap A, B to nearest graph nodes.
+2. Determine which partition levels to use (long-distance → more upper-level traversal).
+3. Bidirectional search with contraction hierarchies.
+4. Reconstruct the full path from shortcuts.
+
+## Live traffic
+
+Users running the app send GPS pings every ~5 seconds when driving. From 500M devices, maybe 50M actively driving at peak → **~10M pings/sec**.
+
+Pipeline:
+1. Ping streams into Kafka, partitioned by road segment.
+2. Stream processor (Flink) aggregates: average speed per segment per 1-minute window.
+3. Compare to baseline speed for that segment at that day-of-week + hour.
+4. Compute traffic level (free-flow, slow, congested, jammed).
+5. Update edge weights in the routing graph periodically (not per request — too expensive).
+
+Edge updates propagate as incremental overlays. Routing engines pick them up on the next query without rebuilding.
+
+## Route caching
+
+Popular origin-destination (OD) pairs are called *millions* of times a day. SF → SFO airport is the same route for everyone.
+
+- Cache by `(hash(from), hash(to), hour_of_day, day_of_week)`.
+- Hit rate: ~30-50% depending on how rough you make the hash.
+- Live traffic invalidates every few minutes.
+
+## What I'd flag as risks
+
+- **Routing graph update frequency.** Real-time updates per request = too expensive. Every 2-3 minutes is the compromise. Users see "traffic from 2 minutes ago."
+- **Edge cases in graph.** One-way streets, HOV lanes, time-of-day restrictions, seasonal closures. Graph data is messier than the algorithms.
+- **Mode mix.** Driving, walking, cycling, transit each need different graphs or weights. Transit is its own system (GTFS schedules + live vehicle positions).
+- **Privacy.** GPS pings can re-identify users. Aggregation must happen with differential privacy or at least spatial coarsening.
+
+## Interview pitfalls
+
+- Treating it as one system. Tiles, search, routing, traffic are four systems.
+- 'We'll run Dijkstra.' Not at 200M nodes in milliseconds; name a technique (CH / CRP / A*).
+- Forgetting traffic. A static map + routing without traffic is a 1998 product.
+- Assuming the graph is a pure graph. Real roads have restrictions that make it a far more complex data structure.

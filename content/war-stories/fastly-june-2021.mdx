@@ -1,0 +1,50 @@
+---
+slug: fastly-june-2021
+title: Fastly — one customer config takes down half the web
+date: 2021-06-08
+company: Fastly
+impact: ~49 minutes of global CDN outage. Amazon, Reddit, Twitch, NYT, Guardian, UK gov sites, and thousands of smaller services offline simultaneously. Estimated $4B in aggregate commerce loss.
+summary: A latent bug in Fastly's software was triggered by a single customer's valid config change. The config propagated to the global edge fleet, and every Fastly PoP worldwide started throwing 503s within seconds.
+preventedBy:
+  - feature-flags
+  - bulkhead-isolation
+tags: [edge, cdn, blast-radius, config-change]
+---
+
+## What happened
+
+Fastly deployed new CDN software on May 12, 2021, which contained a latent bug. The bug was never triggered during three weeks of production operation because no customer config combination hit it.
+
+On June 8, a single Fastly customer made a valid configuration change — the kind customers make every day via Fastly's VCL (Varnish Configuration Language) interface. The change was valid by all Fastly's validation checks. When it was pushed to the edge fleet, it triggered the latent bug.
+
+The bug caused every Fastly PoP worldwide to start returning HTTP 503 errors for essentially all traffic. This happened within 60 seconds of the config push.
+
+Recovery:
+- Fastly detected the issue within one minute (automated alerting caught the global 503 rate).
+- Within 45 minutes, engineers rolled back the bad config at a global level.
+- Full recovery took ~49 minutes.
+- A software fix for the latent bug was deployed over subsequent days.
+
+## Why it broke
+
+1. **A latent bug in global infrastructure code.** The bug had passed CI, passed integration tests, passed three weeks of production. It was triggered only by a specific config pattern never seen before.
+2. **Global config propagation was fast.** Fastly's edge fleet accepts config changes globally within seconds — a feature, not a bug, but it meant the blast radius of any single config change was also global.
+3. **No staged rollout of config changes.** Config pushes went to all PoPs simultaneously. There was no canary PoP that would have seen the 503 spike before the rest.
+4. **The bug was in shared code.** Every PoP ran the same software version, so when the bug triggered, it triggered everywhere.
+
+## What would have prevented it
+
+- **Canary PoP for config changes.** A single PoP (or small set) receives new configs first. If error rates spike, the config is quarantined, not propagated globally. See [feature flags](/topic/feature-flags) — percentage rollouts apply to infrastructure config too.
+- **Mandatory wait between stages.** Even a 60-second gap between the canary and the global fleet would have caught this particular incident in time to stop the cascade.
+- **Per-customer config isolation.** [Bulkhead isolation](/topic/bulkhead-isolation) at the edge: one customer's config change should not be able to break another customer's traffic serving. In practice, this is hard — many customers share edge runtime processes — but it's the direction to move in.
+- **Diversity in the edge fleet.** Running the same software version everywhere means every bug is global. A small percentage of the fleet running the previous version would have been unaffected and would have continued serving the traffic that mattered.
+
+## The interview lesson
+
+When designing a config or feature-flag system that affects multiple customers:
+
+1. **Per-customer blast radius.** A config change for customer A must not have any possible effect on customer B's traffic.
+2. **Staged rollout is non-negotiable.** No config that affects runtime behavior should propagate to the entire fleet simultaneously. 1% → 5% → 25% → 100% with manual or automated promotion.
+3. **Rollback must be faster than rollout.** The system that got you into the bad state should get you out of it, fast. If rollback takes 45 minutes and the outage is global, something is wrong with the blast radius.
+
+CDN outages are particularly expensive because they take down thousands of unrelated services simultaneously — the CDN is a shared dependency that makes every customer a victim of every other customer's config pushes.

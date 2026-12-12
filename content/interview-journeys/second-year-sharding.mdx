@@ -1,0 +1,45 @@
+---
+slug: second-year-sharding
+title: The second-year sharding
+scenario: Chirp's primary Postgres crosses 300GB. Pick a shard key and defend it.
+journeyRef: chirp:sharding
+level: L5
+duration: 45 min
+---
+
+## The setup
+
+Chirp is 18 months in. 4M DAU, 50M posts a month, 300GB primary Postgres. Priya pings you on Slack:
+
+> *write p99 is up again. same symptoms as feb. vacuum is behind. we're out of vertical. this is the week.*
+
+Your job: present the sharding plan on Thursday. Maya will be there, Priya will be there, Darius will be there. They want one shard key, defended, with the migration story.
+
+## What's on the table
+
+- `posts` table: 50M/month inserts, read-heavy on timeline queries.
+- Hot query #1: get the N most recent posts for a specific author (`WHERE author_id = ? ORDER BY created_at DESC LIMIT N`).
+- Hot query #2: get a specific post by id (permalinks, embeds).
+- Hot query #3: hashtag feed (cross-author, filtered by hashtag).
+
+## What a strong answer covers
+
+- **Candidate shard keys and their tradeoffs:**
+  - `post_id` — even distribution, but Hot query #1 fans out to every shard. Bad.
+  - `author_id` — Hot query #1 is on-shard. Hot query #2 needs a lookup index (author → shard). Celebrity authors become hot shards.
+  - `created_at` (time bucket) — hot query #1 fans out across recent buckets. Timeline-friendly. New-shard-every-month admin pain.
+  - **Composite: `author_id` for most, with celebrity carve-out.** The pragmatic answer. Celebrities get their own shards or a tier.
+- **Secondary index for post_id lookup** — a thin `post_id → shard_id` table, or encode the shard into the post_id itself (prefix bits). The latter avoids a lookup hop but constrains future resharding.
+- **Hashtag feed** — this is a read view, not a source of truth. Materialize it into a separate hashtag-indexed store, updated via CDC or events. Don't try to make the primary serve this query.
+- **Migration plan.** Dual-write period, backfill, cutover per shard, read traffic bleed. Rollback is key: new reads can go back to the primary while you investigate. Name the tool (logical replication, Debezium, custom) and the duration (weeks, not days).
+- **Resharding story.** You will reshard again. Design for it now: logical shards > physical shards; consistent hashing or lookup table over modulo.
+
+## Probing questions
+
+- A single author produces 10K posts a day. Your shard holds 100 authors. Is this a problem?
+- The CEO wants to add a "trending now" feed. Where does it live?
+- Mid-migration, a shard goes down. What's the blast radius?
+
+## One-line hint
+
+Pick the key that makes the hottest query cheap, then build a cheap-enough answer for every other query on top.

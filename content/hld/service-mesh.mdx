@@ -1,0 +1,103 @@
+---
+slug: service-mesh
+title: Service Mesh
+level: HLD
+difficulty: Intermediate
+tags: [networking, observability, microservices]
+prerequisites: [load-balancing]
+summary: Move retries, mTLS, tracing, and routing out of application code into a sidecar proxy. Powerful at scale, catastrophic overkill when applied too early.
+nextLevel:
+  - circuit-breaker
+  - feature-flags
+---
+
+## The pitch
+
+Every microservice talks to every other microservice over HTTP/gRPC. Each needs retries, timeouts, circuit breakers, mTLS, auth propagation, tracing headers, request logging, load balancing, canary routing, failure injection. If each service implements this in its own language with its own libraries, you have:
+- Inconsistent behavior (Java retry policy ≠ Go retry policy).
+- Upgrade coupling (change the retry lib → rebuild everything).
+- Polyglot pain (every new language = rewrite every concern).
+
+A service mesh puts all of that in a **sidecar proxy** (Envoy) deployed alongside every pod. Your service calls `localhost`, Envoy handles the network. The control plane (Istio, Linkerd) configures all the sidecars.
+
+```
+┌────────────────────┐          ┌────────────────────┐
+│  Service A         │          │  Service B         │
+│  ┌──────────────┐  │          │  ┌──────────────┐  │
+│  │ app code     │  │          │  │ app code     │  │
+│  └──────┬───────┘  │          │  └──────┬───────┘  │
+│         │ localhost│          │         │ localhost│
+│  ┌──────▼───────┐  │ mTLS     │  ┌──────▼───────┐  │
+│  │ Envoy sidecar├──┼──────────┼──┤ Envoy sidecar│  │
+│  └──────────────┘  │          │  └──────────────┘  │
+└────────────────────┘          └────────────────────┘
+         ▲                               ▲
+         │  xDS config                   │
+         └──── Control Plane (Istio) ────┘
+```
+
+## What you get
+
+- **mTLS between every pair of services** — zero-trust networking by default.
+- **Uniform retry/timeout/circuit-breaker** across all languages.
+- **L7 traffic management** — canary 5% of traffic to v2, mirror prod traffic to staging, route based on header.
+- **Rich telemetry** — every call gets trace spans, metrics, access logs without app code.
+- **Policy enforcement** — "service X cannot call service Y" as config, not code.
+- **Rate limiting + auth** — moved out of app code to the edge of each service.
+
+## What it costs
+
+- **Resource overhead.** Each sidecar is a full Envoy — typically 50–200 MB RAM, 1–5% CPU per pod, even idle. On a 1000-pod cluster: 100 GB RAM gone to proxies.
+- **Latency tax.** Each request adds 1–3ms per sidecar (2 hops per call: client sidecar + server sidecar). Noticeable on tight p99 budgets.
+- **Operational complexity.** Istio has ~15 CRDs. Debugging why a request routes a certain way requires understanding xDS, Pilot, and Envoy configs. The learning curve is brutal.
+- **Failure mode blast radius.** The control plane *is* your network. Istio control-plane bugs have caused multi-region outages at Google and elsewhere.
+
+## Istio vs Linkerd
+
+| | Istio | Linkerd |
+|---|---|---|
+| Proxy | Envoy (C++) | linkerd2-proxy (Rust) |
+| Control plane | Heavy, modular | Light, opinionated |
+| Features | Everything + extensions | Core mesh, strict scope |
+| Resource cost | Higher | ~3× lower memory |
+| Learning curve | Steep | Gentler |
+| Right choice when | You need every feature + have an Istio team | You want mTLS + retries + observability, nothing else |
+
+Linkerd is the "boring tech" pick. Istio is the "we'll use everything eventually" pick.
+
+## When to adopt (and when not to)
+
+**Adopt if:**
+- ≥ 20 services in production, polyglot, with cross-team ownership.
+- Compliance needs mTLS everywhere (PCI, FedRAMP, zero-trust mandates).
+- You need canary/traffic-mirroring and can't bake it into every service.
+
+**Don't adopt if:**
+- You have 3 Go services. The sidecars will outweigh the services.
+- You don't have an infra team to run the control plane. It's not a plug-and-play.
+- Your p99 budget is single-digit ms and you can't absorb the proxy hop.
+
+A reasonable middle path: use the sidecar proxy *without* the full mesh — deploy Envoy as a reverse proxy per service, skip Istio. You get mTLS and retries without the control-plane complexity.
+
+<ProsCons
+  pros={[
+    "mTLS, retries, timeouts, circuit breaking uniform across all services — regardless of language.",
+    "Observability (metrics + traces) for free; no code change in applications.",
+    "Traffic management (canary, mirror, route-by-header) as declarative config.",
+    "Decouples network concerns from business logic — ops can tune retries without a code deploy.",
+  ]}
+  cons={[
+    "Significant memory + CPU overhead per pod — a flat tax on every workload.",
+    "Control plane is complex; running Istio reliably takes a dedicated team.",
+    "Adds 1–3 ms per hop — meaningful on tight latency budgets.",
+    "The sidecar becomes a new failure mode: sidecar OOMs, sidecar can't reach control plane, iptables rules misbehave.",
+  ]}
+  realWorld="Google runs essentially every internal service with mTLS via a mesh (not Istio — they use an internal system called gRPC + BoringSSL, but same shape). Lyft wrote Envoy in 2016 to handle their migration from monolith to microservices; it's now the default mesh proxy. The Monzo 2019 outage was traced to a Linkerd upgrade; the postmortem is the canonical cautionary tale on service mesh blast radius."
+/>
+
+## Interview pitfalls
+
+- Reaching for Istio in a greenfield 5-service design. The interviewer wants to see you weigh the cost.
+- Treating 'service mesh' as synonymous with Istio. Linkerd, Consul Connect, and Cilium exist.
+- Forgetting the sidecar failure mode. 'What happens if the sidecar crashes?' is a real question with a nuanced answer.
+- Not acknowledging the alternative — gRPC + library-based resilience + mTLS termination at the edge is a perfectly good design for many teams.

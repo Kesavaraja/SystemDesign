@@ -1,0 +1,23 @@
+---
+slug: cross-region-replication
+title: Cross-region replication bandwidth
+prompt: A SaaS runs its primary DB in US-East and replicates to EU-West and AP-South for geographic read locality. Primary sustains 50k writes/sec on average, each write being ~2 KB after serialization (including WAL overhead). Replication is asynchronous. Estimate the sustained cross-region bandwidth, in Gbps, for all three replicas.
+expectedRange: 1.5-3 Gbps total, 0.5-1 Gbps per region
+category: networking
+hints:
+  - Gbps = bits per second ÷ 10⁹. Don't forget bits vs bytes.
+  - Each write is replicated to two secondary regions.
+---
+
+## Reference working
+
+- Primary writes: 50k/sec × 2 KB = **100 MB/sec = 0.8 Gbps** of WAL data per replica
+- Two secondary regions: **1.6 Gbps total** steady-state
+- Add 20% overhead for TCP, encryption, catchup bursts: **~2 Gbps**
+
+## What strong answers add
+
+- Note that peak writes push this to 3–4 Gbps; provision for 2× steady state.
+- Mention that batching writes before shipping reduces overhead significantly.
+- Call out the cost: cross-region transit is $0.02/GB — this is **~$5k/day** in network cost alone.
+- Compare async (what we assumed) vs sync replication: sync kills write latency by 70–100 ms per write.

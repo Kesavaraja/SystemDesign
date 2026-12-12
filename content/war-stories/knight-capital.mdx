@@ -1,0 +1,45 @@
+---
+slug: knight-capital
+title: Knight Capital — $440M in 45 minutes
+date: 2012-08-01
+company: Knight Capital Group
+impact: $440M loss, firm sold to Getco within months.
+summary: A software deploy repurposed an old feature flag. Live traffic routed to dead code from 2003, which placed millions of unintended orders before traders could unwire it.
+preventedBy:
+  - idempotent-consumer
+  - outbox-pattern
+tags: [deployment, dead-code, risk-controls]
+---
+
+## What happened
+
+Knight Capital was deploying new SMARS (Smart Market Access Routing System) code to support a new NYSE program. The deploy went to 7 of 8 production servers. The 8th was missed.
+
+The new code reused an old feature flag — one that, years earlier, had been wired to a long-abandoned test harness called "Power Peg". On the 7 servers with new code, the flag meant "enable new behavior." On the 8th server, with old code, the same flag re-enabled Power Peg.
+
+At 9:30am ET the market opened. The 8th server interpreted every incoming order as a signal to **buy at the ask and sell at the bid, in a loop**. It executed 4 million trades on 154 stocks in 45 minutes before being shut down.
+
+## Why it broke
+
+1. **Dead code wasn't dead.** Power Peg had been superseded in 2003 but never removed. Nine years later it was still in the binary.
+2. **A feature flag was reused** for a totally different purpose. No system existed to detect the collision.
+3. **The deploy process was manual**, and the one missed server was not detected. There was no automated check that every production host was running the same version.
+4. **There was no circuit breaker on outgoing order volume.** A single host doing 4M trades should have been throttled externally the moment it crossed a reasonable per-minute ceiling.
+
+## What would have prevented it
+
+- **Immutable deploys + version pinning.** Every host must run the same artifact. Mismatched versions should fail health-checks and be drained.
+- **Feature-flag hygiene:** flags are created, retired, and never reused. Observability on flag state per host.
+- **Dead code deletion** as part of normal engineering practice. The best way to make sure dead code can't execute is to delete it.
+- **Per-caller rate limits** at the exchange gateway. Even a bug can't do $440M of damage if the outbound throttle caps order volume per account per minute. See [token bucket rate limiter](/topic/rate-limiter-token-bucket).
+- **A kill switch.** A single command to stop *all* outgoing orders from one trading desk. Knight had no such switch; they had to call people.
+
+## The interview lesson
+
+When you design any system that writes to the outside world — payments, trades, API calls that cost money, DNS records, emails — bake in:
+1. A per-caller rate ceiling.
+2. A circuit breaker on the output stream.
+3. A kill switch that's one command away.
+4. Alarms on *anomalous volume* even if every individual request is within limits.
+
+A failure that costs $440M in 45 minutes is not a bug — it's a design hole. The code that exploited the bug was exactly doing what it was told to do.

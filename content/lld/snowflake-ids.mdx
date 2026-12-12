@@ -1,0 +1,138 @@
+---
+slug: snowflake-ids
+title: Snowflake IDs
+level: LLD
+difficulty: Intermediate
+tags: [identifiers, uniqueness, ordering]
+prerequisites: [sharding-strategies]
+summary: 64-bit IDs that are globally unique, time-sortable, and generated without a central coordinator. Twitter's 2010 trick that every modern system either copies or builds on.
+nextLevel:
+  - consistent-hashing
+  - sharding-strategies
+---
+
+## What you want from an ID
+
+- **Globally unique.** No coordination with others.
+- **Sortable by time.** Range scans "give me yesterday's rows" work without a secondary index.
+- **Compact.** Fits in a 64-bit int for cheap indexing.
+- **Opaque.** No PII, no business logic baked in.
+- **Fast.** Thousands per second per generator, no network call per ID.
+
+Autoincrement in a DB: compact and sortable, but needs coordination (sequential bottleneck, breaks when you shard). UUIDv4: unique and local but 128 bits, not sortable, hurts B-tree locality on inserts. Snowflake splits the difference.
+
+## The layout
+
+Twitter's original, still the common shape:
+
+```
+  1 bit   41 bits (ms since epoch)    10 bits (worker)    12 bits (seq)
+┌──────┬─────────────────────────────┬──────────────────┬──────────────┐
+│  0   │ timestamp                   │ machine id       │ seq          │
+└──────┴─────────────────────────────┴──────────────────┴──────────────┘
+```
+
+- **1 bit sign.** Always 0 — IDs stay positive in signed int64 (Java, Postgres bigint).
+- **41 bits timestamp** (milliseconds since a custom epoch). 2⁴¹ ms ≈ 69 years.
+- **10 bits machine id.** 1024 generators.
+- **12 bits sequence.** 4096 IDs per ms per machine = 4M IDs/sec per machine.
+
+Total: 4M × 1024 = ~4B IDs/sec fleet-wide. Enough for essentially anyone.
+
+## Generating one
+
+```ts
+class SnowflakeGenerator {
+  private lastMs = -1
+  private seq = 0
+  private readonly epochMs = 1577836800000  // 2026-01-01 as example
+  constructor(private machineId: number) {
+    if (machineId < 0 || machineId > 1023) throw new Error('bad machine id')
+  }
+
+  next(): bigint {
+    let ms = Date.now()
+    if (ms < this.lastMs) {
+      // clock went backwards — refuse rather than issue duplicates
+      throw new Error('clock skew')
+    }
+    if (ms === this.lastMs) {
+      this.seq = (this.seq + 1) & 0xfff
+      if (this.seq === 0) {
+        while (Date.now() <= this.lastMs) {}  // spin-wait to next ms
+        ms = Date.now()
+      }
+    } else {
+      this.seq = 0
+    }
+    this.lastMs = ms
+
+    return (BigInt(ms - this.epochMs) << 22n)
+         | (BigInt(this.machineId) << 12n)
+         | BigInt(this.seq)
+  }
+}
+```
+
+The spin-wait handles the pathological case of 4096+ IDs in the same millisecond. In practice it never fires.
+
+## The clock problem
+
+Snowflake is a time-sortable ID generator. It assumes a monotonic clock.
+
+- **NTP skew.** Normal. Small, but can cause brief non-monotonic sequences across machines.
+- **Clock going backwards.** NTP corrections, VM time-travel, DST bugs. The generator above refuses — better to error than to issue duplicate IDs.
+- **Monotonic clock vs wall clock.** Use `CLOCK_MONOTONIC` + a saved start time, or Java's `System.nanoTime()`, to avoid wall-clock jumps.
+
+## Machine ID assignment
+
+Three strategies, ordered by robustness:
+
+1. **Static config.** Each deployment has a hard-coded machine id. Simple; breaks on autoscaling.
+2. **Zookeeper/etcd lease.** Each generator claims a machine id on startup; releases on shutdown. Reliable but needs a coordinator.
+3. **Random with collision check.** Pick random; probe for ID collisions in a shared registry. Eventual consistency; works at any scale.
+
+## Variants everyone should know
+
+- **UUIDv7** (standardized 2024). 48-bit ms timestamp + random. Sortable, 128 bits, no machine id needed. Modern default for greenfield.
+- **ULID.** 48-bit ms timestamp + 80 bits random, Crockford base32. Lexicographic sort = time sort.
+- **KSUID** (Segment). 32-bit timestamp + 128 random. 27-char base62. Great for external exposure.
+- **Discord Snowflake.** Same shape as Twitter's with Discord's epoch (2015-01-01).
+- **Instagram's Postgres snowflake.** Timestamp + shard id + sequence from a Postgres `SEQUENCE` — brilliant hack that avoided running a separate ID service.
+
+| | Size | Sortable | Needs coordination | External-safe? |
+|---|---|---|---|---|
+| UUIDv4 | 128 | ❌ | ❌ | ✅ |
+| UUIDv7 | 128 | ✅ | ❌ | ✅ |
+| ULID | 128 | ✅ | ❌ | ✅ |
+| Snowflake | 64 | ✅ | Machine ID | ⚠️ (leaks timestamp) |
+| KSUID | 160 | ✅ | ❌ | ✅ |
+
+## Watch out
+
+- **Leaks timestamps.** A snowflake ID reveals when the record was created. Not great for externally-visible URLs in privacy-sensitive apps.
+- **B-tree inserts.** Time-sortable IDs cluster inserts at the end of the index — that's good for throughput. Random IDs (UUIDv4) scatter inserts, destroying cache locality. Snowflake wins big here.
+- **Overflow.** 41 bits of ms lasts 69 years from the epoch you chose. Pick an epoch recent enough that you can shift later if needed.
+
+<ProsCons
+  pros={[
+    "Globally unique with no coordination per ID — just machine-id assignment at startup.",
+    "Time-sortable — range scans for 'recent' rows are cheap without a secondary index.",
+    "64 bits fits in a native int on every language and database.",
+    "Trivially shardable: the timestamp prefix makes natural write hotspots on the newest shard, which also makes resharding on time-based ranges feasible.",
+  ]}
+  cons={[
+    "Leaks creation timestamps — sometimes a privacy concern.",
+    "Needs a strategy for machine-id assignment — adds one piece of coordination infra.",
+    "Clock skew / going-backwards is a real failure mode; needs code to handle.",
+    "Writes concentrate on the latest-timestamp shard, which is both a feature (locality) and a bug (hot writes).",
+  ]}
+  realWorld="Twitter's original snowflake service ran as a standalone Scala microservice; every tweet, DM, and user had an ID generated by it. Discord uses the same layout with a different epoch — 2015-01-01 — and generates ~billions of IDs/day across messages, users, and channels. Instagram's 2012 'sharding + IDs' post is the canonical read: they encoded shard id directly into the ID for routing without a lookup."
+/>
+
+## Interview pitfalls
+
+- Reaching for UUIDv4 'because it's a standard.' Unsorted inserts into a B-tree are 5–10× slower than sorted ones at scale; UUIDv7 or snowflake wins.
+- Not naming the clock-skew failure mode. Every real snowflake implementation handles it; dismissing it is a flag.
+- Centralized ID service with every INSERT doing a network call. Latency floor = network RTT. Not an ID service — it's the main bottleneck.
+- Forgetting external exposure. Exposing a snowflake ID in a URL leaks the creation time; for user-facing identifiers, consider KSUID or a separate opaque alias.

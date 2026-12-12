@@ -1,0 +1,89 @@
+---
+slug: event-sourcing
+title: Event Sourcing
+level: HLD
+difficulty: Expert
+tags: [consistency, audit, immutability]
+prerequisites: [event-driven-architecture]
+summary: Store every change as an immutable event. The current state is a projection, not the source of truth. Unparalleled auditability — at the cost of everything else.
+nextLevel:
+  - change-data-capture
+  - saga-pattern
+---
+
+## The inversion
+
+A normal system stores state. You read `accounts.balance = 150` directly.
+
+Event-sourced, you store a log of events. The balance is computed:
+
+```
+AccountOpened { id: 42 }           → 0
+MoneyDeposited { amount: 100 }     → 100
+MoneyDeposited { amount: 50 }      → 150
+MoneyWithdrawn { amount: 30 }      → 120
+```
+
+The events are the source of truth. The current state is a *projection* — a materialized view you can throw away and rebuild.
+
+## Why anyone would do this
+
+- **Perfect audit.** Every change, with who, when, why. Not a nice-to-have in regulated domains.
+- **Time travel.** "What did the balance look like at 09:17 last Tuesday?" A simple fold up to that timestamp.
+- **Multiple read models.** The same event stream feeds a transactional view, a reporting view, a search index — each a different projection.
+- **Temporal queries.** "Show me the customer state before this fraud chargeback." Trivial.
+- **Debugging in production.** Replay events locally against the same code to reproduce a bug.
+
+## CQRS, inevitably
+
+Event sourcing almost always ships with Command-Query Responsibility Segregation:
+
+- **Commands** change state → emit events → append to the event store.
+- **Queries** read from projections (read models) built from events.
+
+The write side and read side are physically different stores. Writes are append-only; reads are whatever shape the query needs.
+
+## The hard parts nobody warns you about
+
+- **Schema evolution.** Events live forever. You renamed `userId` to `accountId` three years ago? Every replay still has to handle the old shape. Versioning events (upcasters, polymorphic deserializers) is unavoidable.
+- **Snapshots.** Replaying 10M events to compute a balance is absurd. You snapshot the projection every N events. Snapshots are a cache and have all of caching's problems.
+- **Compensating events, not deletions.** You can't delete `MoneyDeposited`. You emit `MoneyDepositReversed`. The log keeps growing. GDPR right-to-be-forgotten vs. event sourcing is a genuine conflict — usually solved by crypto-shredding (encrypt PII per subject, delete the key).
+- **Transaction boundaries get tricky.** A command must atomically: append events + update any read models the next command reads. Usually one aggregate per event stream, serialized access per aggregate.
+
+## Event sourcing vs event streaming vs CDC
+
+- **Event sourcing**: events are the state. Your DB is a log.
+- **Event streaming** (Kafka-centric): events are *a copy* of state changes shipped between services. Your DB is still a DB.
+- **[CDC](/topic/change-data-capture)**: events are *reads of* DB state changes. You don't change your app.
+
+Event sourcing is the deepest of the three, and the one you should almost never reach for unless you need the audit guarantee.
+
+## When to use it
+
+- Financial ledgers. (Yes.)
+- Regulatory audit domains (healthcare records, compliance). (Yes.)
+- Collaborative editing (events = operations in an OT/CRDT log). (Yes.)
+- A standard CRUD app. (**No.** The accidental complexity dwarfs the benefit.)
+
+<ProsCons
+  pros={[
+    "Perfect audit trail — every state change recorded, never mutated.",
+    "Time travel: state at any point in history for free.",
+    "Multiple read models from one source of truth without ETL.",
+    "Replay enables migration, debugging, and new features that need history.",
+  ]}
+  cons={[
+    "Schema evolution of events is forever — every version must be deserializable.",
+    "Eventual consistency between write side and read side is now a UX problem.",
+    "GDPR deletion requires crypto-shredding or explicit anonymization events.",
+    "The learning curve is steep — new engineers routinely build broken read models for months.",
+  ]}
+  realWorld="LMAX built the entire London stock exchange matching engine on event sourcing in 2011 — 6M orders/sec on one thread, because the log is append-only and deterministic replay reconstructs any state. Nubank, Latin America's largest neobank, uses Datomic (event-sourced DB) as the system of record for every customer transaction. The usual cautionary tale: a team adopts ES for a simple CRUD app and spends six months reinventing joins."
+/>
+
+## Interview pitfalls
+
+- Suggesting event sourcing because "audit is important." Normal DBs with change tracking (temporal tables, CDC) usually cover 90% of audit needs with 10% of the complexity.
+- Not separating event store from read models (no CQRS). You get the complexity without the benefit.
+- Ignoring versioning. The first event schema change will stop production until you backfill.
+- Confusing "event-sourced" with "uses Kafka." Kafka is a transport, not an event store (though it can be one).

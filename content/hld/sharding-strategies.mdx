@@ -1,0 +1,82 @@
+---
+slug: sharding-strategies
+title: Sharding Strategies
+level: HLD
+difficulty: Intermediate
+tags: [scalability, partitioning, databases]
+prerequisites: [database-choice-sql-vs-nosql]
+summary: Chirp's Postgres crossed 300 GB. Drift's trip-history table reached 8 TB. Both teams had to split their data across nodes, and both had to pick a shard key before they fully understood how it would be read. Four strategies, each with a specific failure mode. Pick wrong and you reshard in anger.
+nextLevel:
+  - consistent-hashing
+  - hot-key-mitigation
+---
+
+When Chirp's Postgres crossed 300 GB, Maya spent a week with the same question Priya had seen a year later at Drift when the trip-history table hit 8 TB: *what do we split on?* Choose user_id and a single celebrity's shard melts under fan-out. Choose post_id and a user's own timeline needs a scatter-gather across every shard they've ever written to. Choose by region and Europe's shard is quiet while US-East is on fire.
+
+The first thing both teams learned was that the choice is about the *dominant read pattern*, not about an abstract notion of even distribution. The second thing they learned was that getting the choice wrong doesn't end the world — it just means a resharding project a year later. This page is the four options and how each one fails.
+
+## The four strategies
+
+| Strategy | Key → shard | Good for | Pain point |
+|---|---|---|---|
+| **Range** | Sort key, split by ranges | Range scans, time-series | Hot ranges (recent data) |
+| **Hash** | `hash(key) mod N` | Uniform load | Rebalancing on `N` change |
+| **Directory (lookup)** | External map `key → shard` | Flexibility, cross-shard moves | The directory itself is a SPOF |
+| **Geo / tenant** | By customer region or tenant id | Compliance, isolation | Imbalance — one tenant eats half |
+
+Most real systems are hybrids: hash-of-(tenant, key) with a directory for whales.
+
+## Choosing shard keys
+
+The single highest-leverage LLD decision in a sharded DB. Rules:
+
+1. **High cardinality.** Millions of distinct values, not three.
+2. **Even distribution.** Hash it if your natural key is skewed.
+3. **Co-located access.** Put things you query together in the same shard. If you always read a user's orders *with* their profile, both shard on `user_id`.
+4. **Immutable.** If the shard key can change, you need cross-shard move logic — ask DynamoDB users how fun that is.
+
+The classic mistake: sharding by `created_at`. Writes all hit the newest shard. One shard is on fire, 99 are idle.
+
+## Resharding
+
+Reshards happen when:
+- One shard runs hot (bad shard key, viral tenant).
+- Node capacity grows or shrinks.
+- You split one logical shard into two physical shards (DynamoDB does this for you).
+
+Three ways to do it:
+- **Stop the world.** Downtime, simple. Only acceptable for tiny tables.
+- **Dual-write + backfill.** Write to old and new, backfill history, read from new, drop old. Weeks of work, zero downtime if done right.
+- **Online split with CDC.** The DB does it: stream the old shard's log to the new one, atomically cut over. DynamoDB, Spanner, TiDB do this. You don't.
+
+## Cross-shard queries
+
+If your query needs data from multiple shards, you have three bad options:
+- **Scatter-gather.** Hit every shard, merge. Latency = slowest shard. Doesn't scale past ~100 shards.
+- **Denormalize.** Copy the related data into the querying shard. Writes get more expensive, reads get fast.
+- **Give up and move to a search index.** Project the relevant fields into Elasticsearch, query there, hydrate from the shards.
+
+Cross-shard transactions are a special horror. Spanner does them with 2PC + TrueTime. Everyone else should design them out.
+
+<ProsCons
+  pros={[
+    "Horizontal scale beyond a single node — the only path once you outgrow one server.",
+    "Blast radius: a bad shard affects a slice of users, not everyone.",
+    "Per-tenant isolation is natural if you shard by tenant.",
+    "Range sharding gives you O(log N) range scans.",
+  ]}
+  cons={[
+    "Cross-shard joins and transactions are either slow or impossible.",
+    "Hot shards become operational incidents — and *will* happen with real traffic.",
+    "Rebalancing is multi-week work and every migration carries data-loss risk.",
+    "You've just invented a distributed system with every CAP consequence attached.",
+  ]}
+  realWorld="Instagram shards Postgres by user_id with ~4096 logical shards mapped onto ~32 physical servers. A new physical server picks up a block of logical shards without data moving (consistent-hash-style). Figma famously stayed on one Postgres for years, then horizontally sharded in 2023 using Vitess — their blog is the canonical case study of 'shard later than you think'."
+/>
+
+## Interview pitfalls
+
+- Choosing a shard key without thinking about *the dominant query pattern*. Reads drive shard-key choice more than writes.
+- Not stating what happens when a shard dies. (Replicate each shard — you now have `N × R` nodes.)
+- Hand-waving the reshard. If you can't explain how you'd split a shard online, you haven't designed it.
+- Ignoring secondary indexes. A global secondary index on a sharded table *is* a second sharded table.

@@ -1,0 +1,120 @@
+---
+slug: multi-tenancy
+journey: chirp
+part: 9
+title: How multi-tenancy unlocked Chirp's enterprise tier
+chirpMoment: Year 2.5. A Fortune 500 wants to use Chirp internally. They have three requirements the consumer architecture cannot satisfy. "Isolation. Compliance. Residency."
+topic: multi-tenancy
+topics: [multi-tenancy, secrets-management, backups-and-dr]
+checkQuestion: What's the hidden operational cost of giving every enterprise tenant its own database, and when is that cost worth paying anyway?
+---
+
+The email had been sitting unread on Priya's phone for four hours because she had been in an airport and had assumed, from the subject line, that it was a vendor pitch.
+
+She read it on the plane. The subject line was *Chirp Enterprise?* The sender was a VP of something at a bank Maya had grown up seeing on a stadium. The body had three words highlighted in yellow: *isolation, compliance, residency.* It ended with a sentence Priya read twice — *We would be a reference customer for your enterprise tier if you had one.*
+
+Chirp did not have an enterprise tier.
+
+Priya forwarded the email to Maya with no commentary. Maya opened it in the back of an Uber on her way home from dinner, read the three yellow words, and sat with her phone on her thigh for a full minute. Then she typed back:
+
+> maya: we don't have an enterprise tier.
+>
+> priya: we could.
+>
+> maya: let's call tomorrow.
+
+## The three requirements, which were really four
+
+They were in Narwhal at 9:30 the next morning. Priya had printed the email, which Darius thought was adorable, until he read it and stopped thinking anything was adorable.
+
+"Isolation," Priya read. "Their legal team won't allow their data on infrastructure shared with consumer users."
+
+"That's a separate database."
+
+"That's a separate everything. Separate DB, separate cache, separate SSE pool, separate workers. No shared compute, no shared storage."
+
+"Why?" Darius asked.
+
+"Because if a consumer account gets exploited and someone pivots laterally through the cache layer, their data is one query away. Legal won't accept *we have access controls.* They want the access controls to be *there is no path from there to here.*"
+
+"Okay."
+
+"Compliance." Priya tapped the second word. "SOC 2 Type II. Every access to their data, logged, attributable to a person. Audit trail that survives an external auditor's six-month review. Right now our access logs are *maybe in CloudTrail, maybe in Postgres audit extension, maybe in nothing.* That has to change."
+
+"Residency." Darius this time. "EU employees' data has to live in the EU."
+
+"Which means we need a European region."
+
+"Which we don't have."
+
+"Which we don't have."
+
+Maya wrote the fourth word on the whiteboard herself. *Operations.* It wasn't in the email, but it was coming. A single-tenant deployment per customer meant *this* deploy times *N customers.* They had been an engineering team. They were about to become an operations team.
+
+"We should hire an SRE," she said.
+
+"We should hire an SRE," Priya agreed.
+
+## The architectural fork, which was the conversation Chirp had been avoiding
+
+Consumer Chirp was pooled. One database, one schema, `tenant_id` columns everywhere. Cheap. Simple. The thing that had gotten them to four million DAU on an engineering team that fit in one conference room.
+
+Enterprise Chirp could not be pooled. It had to be siloed — a full stack per customer, parameterized at provision time. Same code, same features, different everything underneath.
+
+"How much more expensive?" Maya asked.
+
+Priya had the number. "Ten times per user, roughly. A silo customer at 10,000 employees costs us what 100,000 consumer users would. The enterprise contract pays for it. It isn't a product-market fit issue; it's a *do we want to be in this business* issue."
+
+"Do we?"
+
+Priya looked at her for a long second. "The email names a bank with a quarter-million employees. Yes. We want to be in this business."
+
+She put a diagram on the screen that Darius had drawn the night before. Shared control plane — billing, admin UI, support tooling. Isolated data plane — per-customer database, cache, real-time fleet, chosen region. One codepath, two deployment modes.
+
+See **[multi-tenancy](/topic/multi-tenancy)**: pure silo for enterprise, pure pool for consumer, running side by side under one application.
+
+## Sana, SRE
+
+Sana Okafor started three weeks later. She had done SRE at a payments company and had the first thing Maya had ever seen in an SRE interview that she had unreservedly loved — a pen-and-paper sketch, folded into a cover letter, of what she thought Chirp's on-call rotation was probably structured like, and what she thought was probably wrong about it. Two of the three things had been right.
+
+On her second day, Sana walked into Narwhal with a laptop and said *you have seventeen secrets in environment variables and nineteen in config files and I've already found three of them in Slack history.*
+
+Maya winced.
+
+"Vault," Sana said. "Today."
+
+The audit was coming. A SOC 2 auditor was going to ask *how do you rotate credentials* and *who has access to production database passwords* and the honest answer was going to be *badly* and *too many people.* Sana set up HashiCorp **[Vault](/topic/secrets-management)** over the next two weeks. Applications authenticated via their Kubernetes service accounts. Vault issued short-lived Postgres credentials, per-pod, expiring every hour. Every credential issue was logged in an append-only audit store in a separate AWS account — an account where nobody from engineering had write permissions, including Priya, including Maya.
+
+"Even root in production," Sana said, "can't delete the log."
+
+"Even Maya?" Darius asked.
+
+"Especially Maya."
+
+## RPO and RTO, which Maya had never had to say out loud
+
+"We have snapshots" was Maya's original answer to the auditor's backup question. Sana walked her into a conference room and pulled a piece of paper out of a binder.
+
+"Recovery Point Objective," she said, writing *RPO* on the paper. "How much data are we willing to lose? Right now, we don't know. Maybe five minutes, maybe twenty-four hours, depending on how recent the last snapshot was. That's not an answer we can give the auditor."
+
+"Okay."
+
+"Recovery Time Objective." She wrote *RTO.* "How long after a disaster until we're serving traffic again? Right now, also don't know. Depends on whether the right engineer is awake and whether they can find the snapshot. That is also not an answer."
+
+Chirp wrote the policy over the following week. **RPO five minutes**, via point-in-time recovery on Postgres with continuous WAL shipping. **RTO one hour**, via a warm standby in a second availability zone that got continuously fed. See [backups and DR](/topic/backups-and-dr). Sana scheduled the first restore drill for the following month — pick a backup, spin up a staging environment from it, verify every table's row count and a sample of actual content. The drill became quarterly. She marked the next three on the calendar in red before leaving the room.
+
+## What crossing the line felt like
+
+Maya was sitting at home on a Sunday six months later, looking at the enterprise ops dashboard Sana had built. It had its own tab. Its own PagerDuty rotation. Its own runbooks. Its own slower deploy pipeline, where every customer got a canary. Every feature now had a column on the launch checklist that read *does this work in enterprise?*
+
+She thought about her Post-it. *If this fails, what fails with it?* The enterprise bank had a dashboard they watched with their own eyes. If Chirp's consumer side had a bad hour, the bank's side was supposed to be completely unaffected. Not *mostly.* Not *usually.* Completely. The silo was that promise made in architecture.
+
+Compliance and scale, together, are what turn a product company into an operations company. Chirp had just crossed that line. Not loudly, not with an announcement, but with a quarterly restore drill on Sana's calendar and a Vault token expiration her laptop had just warned her about at 7:14 on a Sunday evening.
+
+## The topics that fixed this
+
+- **[Multi-tenancy](/topic/multi-tenancy)** — pool vs silo vs hybrid, and which argument each one is really the answer to.
+- **[Secrets management](/topic/secrets-management)** — Vault, short-lived dynamic credentials, and the bootstrap problem.
+- **[Backups and DR](/topic/backups-and-dr)** — RPO, RTO, the quarterly restore drill, the 3-2-1 rule that Sana had taped to the wall.
+
+**What broke next**: a user in Sydney filed a support ticket. The ticket said, in its entirety: *Chirp is slow. Everything is 240ms. Is this normal?* Sana forwarded it to Priya with the subject *speed of light.*

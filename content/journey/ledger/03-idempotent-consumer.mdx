@@ -1,0 +1,95 @@
+---
+slug: idempotent-consumer
+journey: ledger
+part: 3
+title: The webhook that fired twice — and the key that only let it count once
+chirpMoment: "Thursday, 11:02 AM. A bank's webhook arrives twice for the same ₹42,000 payment, three seconds apart, with different request IDs. Aditi learns the difference between retry safety at the transport layer and idempotency at the business layer."
+topic: idempotent-consumer
+topics:
+  - idempotent-consumer
+  - retry-patterns
+---
+
+**Thursday, 11:02 AM.** The alert came in on a Slack channel called `#ledger-funnies`, which Aditi had created three weeks earlier specifically to catch the small, almost-interesting anomalies that were not big enough to page but were big enough to know about. The bot that posted to it had a single job: watch for any account whose balance had moved twice within three seconds for what appeared, by amount and timing, to be the same real-world event.
+
+`#ledger-funnies` lit up:
+
+> **ledger-bot**: Account `merchant-0117 / Sanghvi Jewellers Mumbai` — two credits of ₹42,000 observed 2.1 seconds apart. Journal entries `je_8a2f1` and `je_8a2f3`. Source webhook: bank A. Investigate.
+
+Aditi was reading it two minutes later with her laptop balanced on her knee at a café on JM Road, because she had gone out for lunch alone, which she had been trying to do more of. She closed her laptop. She paid for the thali she had not yet eaten. She walked back to Startup Oasis.
+
+**11:23 AM.** Felix was already looking at it. On the whiteboard he had drawn a timeline: two arrows pointing from a box labeled `Bank A` to a box labeled `Ledger webhook handler`, at times t=0 and t=2.1s. Both arrows were labeled `POST /webhooks/bank-a/payment-completed`. Both carried a payload that described a payment to Sanghvi Jewellers for ₹42,000. The bodies were identical except for one field: `webhook_id`. One was `wh_7812`, the other was `wh_7819`.
+
+"Two webhook IDs," Aditi said. "Same payment."
+
+"Bank A's retry policy," Felix said. "They retry if we don't acknowledge within two seconds with a 200. Our handler took 2.4 seconds the first time — a GC pause, or a slow network — and they retried. Each retry generates a new `webhook_id` on their side. Same payment, two deliveries, two IDs."
+
+Aditi looked at the whiteboard.
+
+"We treated them as two events," she said, "because our idempotency key was the `webhook_id`."
+
+"Yes."
+
+"We should have keyed on the *payment* ID. The thing that is actually the same across both deliveries."
+
+"Yes. The transport-layer ID — the webhook_id — is a thing about the delivery. The business-layer ID — the payment_id — is a thing about the event. We were conflating them."
+
+Aditi had grown up translating between her mother's accounts and her father's bank statements and had always understood that two pieces of paper describing the same rupee were still only one rupee, but she had not, until this moment, understood that the same principle applied to webhooks. She stared at the whiteboard for a long moment and then said the thing out loud, because Felix liked it when she said things out loud so he could correct them if she was wrong.
+
+"An idempotent consumer," she said, "is one where the key you deduplicate on is a property of the *event*, not a property of the *delivery*. The event ID is the payment ID. The delivery ID is the webhook ID. If we see the same payment ID twice, we recognize it, and we do nothing the second time — not a no-op silently, but a no-op that is still acknowledged with a 200 so the bank stops retrying."
+
+"Yes."
+
+"And the idempotency check has to happen before the journal entry, not after. We cannot write the second journal entry and then discover, upon trying to commit, that we already wrote one. We have to look up first."
+
+"Yes. And the lookup and the write have to be atomic, or we create a new race."
+
+**1:18 PM.** They designed the idempotency store. It was its own Postgres table, called `processed_events`, with columns `event_id`, `event_type`, `first_seen_at`, `result`, `journal_entry_id`. The primary key was `(event_id, event_type)`. The flow for every incoming webhook became:
+
+1. Open a Postgres transaction.
+2. INSERT INTO `processed_events` with the `event_id` and `event_type`, using `ON CONFLICT DO NOTHING RETURNING *`.
+3. If the INSERT returned a row — this is the first time we've seen this event — process it. Write the journal entry. Update `processed_events` with the journal_entry_id and `result='success'`. COMMIT.
+4. If the INSERT returned no row — we've seen this event before — read the existing row. Return the stored result to the caller.
+5. Either way, return 200 OK to the bank.
+
+The elegance, Aditi thought, was that the uniqueness constraint on `(event_id, event_type)` did the work of the race-condition prevention for free. Two workers trying to process the same webhook in parallel would both attempt the INSERT; one would succeed, the other would get `DO NOTHING`, and the second would discover, on its read, that the first had already processed the event. It was the same mechanism she had used for the `transaction` table, but applied to the boundary between the world and Ledger, rather than inside Ledger.
+
+Felix had one more question.
+
+"What about the response?" he said. "If the first processing returned a specific response body — say, a reference number — and the second delivery arrives, and we recognize it as a duplicate, we need to return the same response. Otherwise the bank gets a different answer for what it thinks is the same request, and someone's reconciliation breaks."
+
+"We store the response in `processed_events`. Column `result_body`. JSONB."
+
+"Yes."
+
+"Which means idempotency isn't just about not writing twice. It's about *returning the same answer* the second time. Same input, same output, no matter how many times you ask."
+
+"That is the Stripe idempotency pattern. Yes."
+
+**3:40 PM.** They shipped it that afternoon. The migration was backward-compatible — existing webhooks continued to work, and new ones went through the `processed_events` table. The flag-flip took four lines of code. Aditi deployed it at 4:02 PM. The first webhook to pass through the new code path arrived at 4:02:08 PM from Bank B, for a ₹1,850 payment at a kirana in Nashik. Aditi watched the trace. INSERT into `processed_events`: new row. Write journal entry `je_9c441`. COMMIT. 200 OK. 73 milliseconds end to end.
+
+At 4:02:19 PM, Bank B retried — the first response had taken 2.1 seconds because of a slow debug log Aditi had forgotten to disable. The handler received the retry. INSERT into `processed_events`: `ON CONFLICT DO NOTHING` matched. Read the existing row. Return the stored response body. 200 OK. 4 milliseconds end to end. No journal entry written.
+
+Aditi screenshotted the trace and posted it to `#ledger-funnies` with the caption: *the quietest kind of fix.*
+
+She stood up from her chair. Felix was already putting on his jacket.
+
+"Dinner?" he said.
+
+"Dinner."
+
+**9:46 PM.** On the walk home, Aditi thought about the shape of the problem. The bank didn't know how many times it had delivered the webhook. The bank's retry policy — two-second ack window — was a transport concern, not a business concern. Ledger had to defend itself against the transport, not trust it. That was the pattern. Every piece of state that came from the outside — every webhook, every API call, every retry — had to be assumed to arrive more than once, and the system had to be *shaped* so that arriving more than once made no difference.
+
+She wrote in her notebook, on the way up the stairs to her flat: *every external event is at-least-once. Our job is to make at-least-once feel like exactly-once.*
+
+She underlined *feel like.* Because there was a thing she was beginning to understand, and it was that exactly-once was a story you told yourself, and the story held up only if you built the idempotency store on both sides.
+
+She did not know yet that the next problem would be from the other direction: a payment Ledger initiated to a bank, where the retry decision was *theirs* and the idempotency key had to be sent by *her,* and it had to be a key the bank would accept, and the bank's definition of *what counts as the same request* was not the one she wanted.
+
+## The topics that fixed this
+
+- **[Idempotent consumer](/topic/idempotent-consumer)** — key on event identity, not delivery identity; ack with the stored result on retries.
+- **[Idempotent consumer](/topic/idempotent-consumer)** — same shape, battle-tested; the response body is part of the key's contract.
+- **[Retry patterns](/topic/retry-patterns)** — the bank's retry policy is the system you don't control; design for it.
+
+**What broke next**: a payment Ledger initiated to a bank retried with the same idempotency key, but the bank's definition of *same request* disagreed with Ledger's, and ₹60,000 nearly left twice.

@@ -1,0 +1,38 @@
+---
+slug: dubai-active-active
+title: Dubai active-active
+scenario: Drift launches in Dubai. 180ms round-trip to Mumbai primary. Design multi-region.
+journeyRef: drift:multi-region
+level: L6
+duration: 45 min
+---
+
+## The setup
+
+Drift is launching in Dubai. Meera — now CEO — announces it at the all-hands. Arjun watches the slide and does the math in his head: every booking from Dubai crosses the Arabian Sea to the Mumbai primary. 180 ms round-trip. A booking is six serialized calls — that's a full second added to every ride. Ravi, the SRE lead, taps a blue electrical-tape sticker onto his MacBook before the slide even leaves the screen.
+
+Design the multi-region architecture. Dubai go-live is in eight weeks.
+
+## What a strong answer covers
+
+- **Classify by consistency need.** Drift has three kinds of data: rider/driver identity (strong consistency, low write rate); live location and dispatch state (high write rate, fuzzy consistency OK); trip history and payments (strong consistency, moderate rate). Each lands in a different pattern.
+- **Active-active vs active-passive per data class:**
+  - **Identity and payments:** Active-passive. Primary in one region per tenant/country. Dubai riders land in Dubai primary; Mumbai riders land in Mumbai primary. Cross-region reads are rare (expat on vacation).
+  - **Live dispatch:** Fully regional. Dubai drivers and riders match within Dubai only. The dispatch service in each region owns its own state. No cross-region write path.
+  - **Trip history:** Written locally, replicated globally for analytics via CDC. Reads are local.
+- **Avoid the cross-region write.** The 180 ms is only a problem if the booking requires a Mumbai write. Move the write: Dubai booking writes go to Dubai's own primary, not Mumbai's. Then the Arabian Sea isn't in the hot path.
+- **Routing.** Geo-routing at the edge (country → region). A rider traveling across the Arabian Sea is a cold-path case — handle with a fallback, not optimize for.
+- **Replication strategy.** Trip history and event streams replicate via CDC with region-prefixed IDs (no primary-key collisions). Read-side services tolerate second-scale lag.
+- **Conflicts.** Can two regions write to the same identity record? In theory no (rider lives in one region), in practice yes (edge cases on sign-up migration). Design a conflict policy: last-write-wins with vector clocks, or CRDTs for specific additive fields (loyalty points, driver ratings).
+- **DR across regions.** If Mumbai goes down, what happens to Mumbai riders mid-trip? Read-only mode? Failover to Dubai with degraded capabilities? State this.
+- **The first cross-region incident.** 40 minutes into Dubai-Mumbai transit latency, retries pile up, both regions degrade. Design the circuit at the region boundary.
+
+## Probing questions
+
+- A rider signs up in Dubai, moves to Mumbai permanently. Where does their account live? Can they still see old trips?
+- A regulator in the UAE requires that Dubai rider data stay in UAE. Does your design satisfy it?
+- You've designed Dubai as active-active with Mumbai. Now you want to add Dubai-only features (local payment methods). Do you build them in Mumbai and feature-flag, or only in Dubai?
+
+## One-line hint
+
+Decide which writes must cross the ocean and eliminate the rest; the ones that remain are the real design problem.

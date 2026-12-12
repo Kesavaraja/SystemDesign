@@ -1,0 +1,109 @@
+---
+slug: geospatial-indexing
+title: Geospatial Indexing
+level: HLD
+difficulty: Intermediate
+tags: [search, indexing, maps]
+prerequisites: [database-choice-sql-vs-nosql]
+summary: Three data structures power every "find nearby drivers" query — geohash, quadtree, and the S2/H3 cell systems. Each trades precision for query shape.
+nextLevel:
+  - sharding-strategies
+  - hot-key-mitigation
+---
+
+## The problem
+
+"Find the 10 closest drivers to the rider's pickup." A naive scan — distance from every driver — is `O(N)` per query. With 500k active drivers in a metro, every pickup becomes a full-table scan. Doesn't work.
+
+You need an index on `(lat, lon)` that supports "give me points within radius R of this point". Standard B-trees don't help — distance is 2D, B-tree is 1D.
+
+## Geohash
+
+Convert `(lat, lon)` to a base-32 string that preserves locality: nearby points share long prefixes.
+
+```
+Empire State:   dr5ru6j
+Rockefeller:    dr5ru7h       ← shares 5-char prefix
+Brooklyn Bridge: dr5rt7u      ← shares 4-char prefix
+Chicago:        dp3wjzg       ← shares 2-char prefix
+```
+
+Prefix length controls precision — one character ≈ halving in each dimension. A 7-char prefix is ~150m × 150m; 6-char is ~1.2km × 600m.
+
+**Query**: compute the geohash for the search point + its 8 neighbors; range-scan each prefix; dedupe + distance-sort the candidates. Fast but has **edge bugs** — points near a cell boundary can be in a visually different cell. The 8-neighbor trick handles most cases; corner cases need a radius expansion.
+
+Redis `GEOSEARCH` uses sorted sets keyed by geohash. Cheap to run on existing Redis, trivially shards by prefix.
+
+## Quadtree
+
+A tree that recursively divides space into 4 quadrants. When a leaf has more than `K` points (say 32), it splits into 4.
+
+```
+    +--------+--------+
+    |  NW:5  |  NE:8  |          Leaves store points.
+    +--------+--------+          Internal nodes store bounds.
+    |  SW:12 |  SE:23 |          Range queries walk the tree.
+    +--------+--------+               ↓
+                       SE splits: NW':6, NE':7, SW':5, SE':5
+```
+
+**Query**: given a search box (or circle), descend into any quadrant whose bounding box intersects the query. Prune aggressively.
+
+Great for **non-uniform distributions** — dense urban areas get fine subdivision, open ocean stays coarse. Downsides: harder to shard than geohash, memory overhead per internal node, tree balance degrades with skewed insert patterns (reinsert/rebalance periodically).
+
+PostGIS uses R-trees (a quadtree cousin) under `ST_DWithin`.
+
+## S2 (Google) and H3 (Uber)
+
+Both map the Earth to a cell hierarchy. S2 uses spherical quadrilaterals via a Hilbert curve projection; H3 uses hexagons.
+
+| | S2 | H3 |
+|---|---|---|
+| Cell shape | Quad | Hexagon |
+| Levels | 30 (1cm² to earth-size) | 15 |
+| Neighbor count | 4 or 8 | **6 (uniform)** |
+| Shape distortion | Some at poles | Low distortion anywhere |
+| Use case | Google Maps, Pokémon Go | Uber dispatch, DoorDash zones |
+
+Hexagons' six uniform neighbors — compared to geohash's rectangular grid where diagonal neighbors are farther than axial ones — make H3 better for distance-equivalent queries ("drivers within 2 km of here").
+
+Both let you take `(lat, lon, level)` → a 64-bit cell id. You index on that id. Queries resolve to "give me rows in cells C, C's neighbors, C's parent (one level up) if we need more results."
+
+## Which to pick
+
+| Use case | Best fit |
+|---|---|
+| Autocomplete over city names, zip codes | Geohash — simple, works anywhere |
+| Live driver tracking (Uber, Instacart) | H3 — hexagonal neighbors, Uber-proven at scale |
+| Global map tiles, imagery | S2 — Google-proven, tight projection math |
+| GIS / government / scientific | PostGIS R-trees — standard tooling |
+| Redis-native geo | Geohash (it's what `GEO*` uses internally) |
+
+## Scaling and sharding
+
+- **Shard by cell prefix** (geohash) or cell id high bits (S2/H3). Puts nearby points together — good for range queries, hotspots in dense cities.
+- **Hot cells.** Manhattan has 100× the density of Montana. Expect skew; apply [hot-key mitigation](/topic/hot-key-mitigation) at the cell level.
+- **Moving objects.** A driver moving 30 mph crosses a 300m cell every ~22 seconds. Every move updates one index entry. For 1M drivers, that's ~45k updates/sec baseline — design the index for write throughput too.
+
+<ProsCons
+  pros={[
+    "O(log N) 2D proximity queries — the only reasonable approach above ~10k points.",
+    "Shard-friendly: nearby cell ids stay colocated, routing queries hit few shards.",
+    "Composable with regular indexes: filter by cell AND by (rating, available, vehicle_type).",
+    "Mature libraries — S2, H3, geohash are all open-source and battle-tested.",
+  ]}
+  cons={[
+    "Edge-cell effects: two points 10m apart can end up in different cells, missed by naive queries.",
+    "Hot cells in dense metros drive sharding complexity and require cell-aware rate limiting.",
+    "Updates dominate write throughput — moving objects are a different workload than static POIs.",
+    "H3 and S2 add learning curve: the cell ids are opaque; debugging means visualizing them.",
+  ]}
+  realWorld="Uber's dispatch system uses H3 cells to match riders with drivers — their 2018 H3 open-source release is the canonical reference. Google Maps uses S2 for everything from tile generation to POI lookup. Pokémon Go uses S2 cells to spawn creatures (a cell is the spawn region). Redis `GEOSEARCH` uses a 52-bit interleaved geohash under the hood — good for tens of millions of points, not billions."
+/>
+
+## Interview pitfalls
+
+- Suggesting raw `WHERE abs(lat - :lat) < d AND abs(lon - :lon) < d`. It's a full scan.
+- Using Euclidean distance for lat/lon without noting that 1° longitude shrinks toward the poles. Haversine, or cell-based prefilter + exact distance.
+- Not acknowledging the moving-object update cost — tracking drivers is 10× harder than tracking POIs.
+- Picking H3 for a text-autocomplete problem. Hexagons don't help here; a geohash prefix is simpler.

@@ -1,0 +1,117 @@
+---
+slug: saga-pattern
+journey: ledger
+part: 5
+title: Mrs. Banerjee's three-way payout — and the compensations that put the money back
+chirpMoment: "Monday, 10:47 AM. A split payout — ₹240,000 across three banks — succeeds on two and fails on the third. Aditi has money in motion with no transaction rollback. She writes her first compensation sequence that afternoon."
+topic: saga-pattern
+topics:
+  - saga-pattern
+  - idempotent-consumer
+  - workflow-engines
+---
+
+**Monday, 10:47 AM.** Mrs. Banerjee's wholesale order had been placed on Saturday morning, two days earlier, by a boutique in Bangalore that wanted thirty hand-woven Paithani saris for a wedding season. The total was ₹240,000. The order had been split, by the mill owners Mrs. Banerjee sourced from, into three payments: ₹96,000 to a weaver cooperative near Yeola, ₹88,000 to a Pune-based wholesaler who held the inventory, and ₹56,000 to Mrs. Banerjee herself as margin and freight. Three banks. Three recipients. One parent order.
+
+In Ledger's new wholesale-payout feature, which Aditi had shipped the previous Wednesday, this was a single API call: *split payout*, a parent transaction with three children. The parent was `completed` only when all three children were.
+
+**10:47:04 AM.** The split-payout handler received the call. It wrote the parent journal entry. It wrote three child journal entries, each with status `pending`. It dispatched three outgoing payout requests, one to each bank.
+
+**10:47:12 AM.** Bank A (Yeola weavers): HTTP 200 OK, settled.
+**10:47:19 AM.** Bank B (Pune wholesaler): HTTP 200 OK, settled.
+**10:47:26 AM.** Bank C (Mrs. Banerjee's own margin): HTTP 503 Service Unavailable. Retry after 30 seconds.
+
+The worker retried at 10:47:56 AM. Bank C: HTTP 503. Again at 10:49:00 AM. Bank C: HTTP 503. Bank C was down. The outage would last — Aditi did not know this yet — four hours and twelve minutes.
+
+The parent payout was in a state Aditi had not seen in production before: two children `completed`, one child `pending`, parent `in_progress`. The weavers had their money. The wholesaler had their money. Mrs. Banerjee had neither received her ₹56,000 nor received an answer about whether the order had gone through.
+
+**11:02 AM.** Aditi was on a call with Mrs. Banerjee. She could hear the sound of the sari shop in the background — the jingle of a door bell, the murmur of a customer.
+
+"Mrs. Banerjee. One of our bank partners is temporarily unavailable. Your ₹56,000 margin has not been sent yet. The other two legs — the weavers and the wholesaler — have been paid. I am calling to tell you this now because I want you to know before you discover it yourself."
+
+"Thank you, Aditi."
+
+"We are either going to complete the third leg when Bank C recovers — probably within a few hours — or if the delay is too long, we are going to roll back the first two legs and tell you the whole order has failed, so that you can place it again or cancel. Either way, you will not be in a state where some weavers have been paid and the order is dead."
+
+"And the order? The saris?"
+
+"The weavers and the wholesaler have been notified. They are holding. If we roll back, we tell them to not ship."
+
+"Then we wait."
+
+Aditi hung up. Felix was watching her.
+
+"What is your rollback plan," he said.
+
+"That is what I am about to write."
+
+**11:28 AM.** The whiteboard. Felix drew a line. On one side he wrote *forward*. On the other side he wrote *backward*. He wrote the steps of the split payout under *forward*:
+
+1. Debit Ledger's pooled account ₹240,000.
+2. Credit weavers ₹96,000.
+3. Credit wholesaler ₹88,000.
+4. Credit Mrs. Banerjee ₹56,000.
+
+Then he wrote, under *backward*, the exact inverse:
+
+1. Debit Mrs. Banerjee ₹56,000. (Only if step 4 succeeded.)
+2. Debit wholesaler ₹88,000. (Only if step 3 succeeded.)
+3. Debit weavers ₹96,000. (Only if step 2 succeeded.)
+4. Credit Ledger's pooled account ₹240,000.
+
+"Every step forward," Felix said, "has a step backward that reverses it. We store, in the saga state, which steps have completed. When a step fails, we execute the backward steps for all the steps that have already completed — in reverse order. This is what accountants would call a reversing entry. This is what Chris Richardson would call a compensating transaction."
+
+"A saga."
+
+"A saga."
+
+"The database can't do this for us because the three banks are not one database. There is no distributed transaction across Bank A, Bank B, and Bank C. We have to orchestrate it in application code."
+
+"Yes. And the orchestrator — the saga coordinator — has to be durable. It has to survive its own crash. Its state has to be in a database, not in memory, so if we crash halfway through a compensation, the next instance picks up and continues."
+
+**1:14 PM.** Aditi designed the saga table. `saga` had an id, a type (`wholesale_payout`), a parent transaction id, a status (`running`, `compensating`, `completed`, `failed`), and a JSONB column called `state` that tracked which steps had been attempted and with what result. Each step in the saga was itself a row in `saga_step`, with columns for the step name, the forward action, the compensating action, the status, and any output (idempotency keys, reference IDs, error messages).
+
+The saga executor was a loop. It pulled the saga's state from the database. It looked at the next pending step. It executed it. It wrote the result back to the database. It committed. Then it moved to the next step. If any step failed and was not retryable within the step's own retry policy, the executor marked the saga `compensating`, reversed direction, and executed the compensating actions for each completed step in reverse order. Each compensating action had to be idempotent — because if the executor crashed mid-compensation and restarted, it had to be safe to re-run from the last known state.
+
+Everything in the system was already idempotent. The idempotency store from Part 3 did the work.
+
+**2:40 PM.** Aditi shipped the saga executor. She ran the existing wholesale payout through it, retroactively — marking the two completed steps as already-done and leaving the third step pending. The executor picked it up. Bank C was still down. The executor retried. 503. The retry policy allowed one more attempt at 3:30 PM, then a declaration of failure.
+
+**3:31 PM.** Bank C: 503. The saga executor marked the forward run failed and transitioned to `compensating`. It wrote the first compensation step: *reverse the ₹88,000 credit to the Pune wholesaler.* It called the wholesaler's bank's refund endpoint, with a new idempotency key derived from the parent saga ID and the step name. The bank accepted the reversal. The saga executor marked the step `compensated`. It committed.
+
+Then the next step: *reverse the ₹96,000 credit to the Yeola weavers.* Same shape. Accepted. Committed.
+
+Then the final step: *credit ₹240,000 back to Ledger's pooled account.* This was internal — a journal entry inside Ledger — so it was immediate. Committed.
+
+**3:48 PM.** The saga's status was `failed`. The parent transaction's status was `failed`. Mrs. Banerjee's dashboard showed the order as *reversed; no debit to any party*. The weavers and the wholesaler had each received a reversal notification. The books, at Ledger, balanced. Trial balance: zero discrepancy.
+
+Aditi called Mrs. Banerjee at 3:52.
+
+"The order has been fully reversed. Nobody was charged. You can re-attempt tomorrow, or we can wait for Bank C to recover and I can call you when it does."
+
+"Tomorrow is fine, Aditi."
+
+"Thank you for your patience."
+
+"Thank you for calling before I had to call you."
+
+**7:30 PM.** Aditi sat with Felix at a dhaba on Karve Road and had a plate of misal pav and thought about the shape of what they had built. A saga was not a distributed transaction. It did not give the ACID guarantees of a database transaction. What it gave you, instead, was a *contract*: for every forward step, you committed to being able to reverse it. And the system kept enough state to execute the reversal even if everything else crashed.
+
+The things she now understood:
+
+- You could not have ACID across three banks. You could have, instead, *eventual consistency with audited compensations.*
+- Every step of a saga had to be idempotent so that retries and resumes were safe.
+- Compensations were not inverses in the mathematical sense. They were business reversals. A refund was not the same transaction as the original, just with a minus sign; it had its own reference, its own journal entry, its own trail.
+- The saga coordinator was the new source of truth for the business process. The individual banks knew only their own slices.
+
+She wrote in her notebook: *the saga is the story the system tells itself about a multi-step operation it cannot do atomically.*
+
+She did not know, as she wrote it, that a bank she had not yet signed — Bank D — would, three weeks from now, demand a full event history going back to every change Ledger had ever made, and the demand would come because of a routine audit, and Ledger did not, at this moment, have an event history. It had the journal entries, which were a form of history, but not the kind the auditor would want.
+
+## The topics that fixed this
+
+- **[Saga pattern](/topic/saga-pattern)** — distributed workflows as a sequence of forward steps and compensations, with durable state between them.
+- **[Idempotent consumer](/topic/idempotent-consumer)** — every step, forward and backward, must be safe to replay.
+- **[Workflow engines](/topic/workflow-engines)** — the class of system that generalizes this pattern.
+
+**What broke next**: a bank demanded Ledger's full event history for a five-year audit, and Aditi realized the journal entries told what, but not *when* or *why*, and the event log she wished she had was going to have to be built on top of the data she already had.

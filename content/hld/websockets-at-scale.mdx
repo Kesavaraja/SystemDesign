@@ -1,0 +1,105 @@
+---
+slug: websockets-at-scale
+title: WebSockets at Scale
+level: HLD
+difficulty: Intermediate
+tags: [networking, real-time, connections]
+prerequisites: [load-balancing]
+summary: HTTP polls scale with requests. WebSockets scale with concurrent connections. Totally different infrastructure — and a totally different set of failure modes.
+nextLevel:
+  - fan-out-write-vs-read
+  - sharding-strategies
+---
+
+## Why not just poll
+
+- **Polling every 5 seconds**: 1M users = 200k req/sec just for "did anything change?" 95% of those return empty. Expensive.
+- **Long-polling**: 1M connections held open. Scales better. Every new message costs one HTTP response + reconnect.
+- **WebSockets / SSE**: 1M persistent connections. New messages are pushed. No reconnect per message.
+
+For real-time chat, live sports scores, collaborative docs, trading — WebSockets win on cost and latency.
+
+## What changes when you choose persistent connections
+
+- **The unit of load is a *connection*, not a request.** 1M users = 1M open sockets, each holding file descriptors, memory, and TCP state.
+- **Load balancers need L7 awareness.** L4 round-robin doesn't understand "connection #3 is for user A, don't kill it." Use HAProxy, NGINX, Envoy with sticky routing.
+- **Scaling means adding servers that hold connections, not that serve requests.** A gateway tier dedicated to connection handling.
+- **Restarts are user-visible.** Every deploy rotates connections. Clients must reconnect gracefully.
+
+## Reference architecture
+
+```
+                                                 ┌──────────────┐
+          ┌──────────────┐    pub/sub            │ Chat service │
+          │ WS gateway 1 │─────────────────────► │ Doc service  │
+   ───────│ (sticky LB)  │                      │ ...          │
+          └──────────────┘                      └──────────────┘
+          ┌──────────────┐                              ▲
+          │ WS gateway 2 │                              │
+   ───────│              │─────────────────────────────┘
+          └──────────────┘
+          ┌──────────────┐          Routing table:
+          │ WS gateway N │          user_id → gateway_id
+          └──────────────┘          (in Redis, watched by gateways)
+```
+
+- **Gateway tier** holds the sockets. Stateless except for the socket itself. Kafka-style pub/sub between gateways and app services.
+- **Routing table** (Redis) tells "where is user X's socket?" Updated on connect/disconnect. Other services look here to send a message.
+- **App services** (chat, docs) are regular stateless services. They receive events ("send message to user X"), look up gateway, publish to it, gateway writes to the socket.
+
+## Resource per connection
+
+- **Memory**: 10-50 KB per connection depending on buffers. For 1M connections: 10-50 GB per gateway.
+- **File descriptors**: 1 per connection. Tune `ulimit -n` and `net.ipv4.tcp_tw_reuse`.
+- **TCP state**: keepalives, timers. Tune `tcp_keepalive_time`.
+- **Realistic per-gateway capacity**: 100k-500k concurrent connections on a modestly-sized box. More requires careful tuning (Discord runs millions per node after ~5 years of custom Erlang/Elixir work).
+
+## Scaling: sticky routing
+
+- **DNS round-robin** — picks a gateway. Client caches. On reconnect, might land on a different one.
+- **Consistent-hash LB on `user_id`** — same user lands on same gateway most of the time, so routing state is stable.
+- **Session affinity cookie** — the LB sees the cookie, routes to the same backend. Simple but brittle (cookie loss = new gateway).
+
+## The thundering-herd on reconnect
+
+A gateway crashes. 500k connections drop. Every client immediately tries to reconnect. The other gateways get hit with 500k simultaneous handshakes.
+
+Fixes:
+- **Exponential backoff with jitter** client-side. 1s, 2s, 4s, 8s + random.
+- **Reconnect rate limit** per gateway. If more than N new connections/sec, reject and tell clients to retry later.
+- **Capacity headroom**. Each gateway should run at 70% of theoretical cap so a sibling failure is absorbable.
+
+## Delivery semantics on persistent sockets
+
+- **No ack by default.** A write to the socket is fire-and-forget. If the TCP connection breaks between write and client-receive, the message is lost.
+- **App-level ack required** for delivery guarantees. Every message gets an ID; client acks; unacked messages replay on reconnect.
+- **Order preserved per connection** (TCP guarantees). Across connections: use sequence numbers and client-side reordering.
+
+## Alternative: Server-Sent Events (SSE)
+
+One-way (server → client) over plain HTTP. Simpler, firewall-tolerant, auto-reconnects. Tradeoff: no client → server channel (use a separate POST for that).
+
+Good fit: dashboards, notifications, status feeds. Not a fit: chat, collaborative editing.
+
+<ProsCons
+  pros={[
+    "Push messages with near-zero latency — no poll delay.",
+    "Order-of-magnitude bandwidth savings vs polling for low-event workloads.",
+    "Enables sub-second UI updates without client-side busywork.",
+    "SSE is a simpler one-way alternative that works through most proxies.",
+  ]}
+  cons={[
+    "Connections are expensive at scale — file descriptors, memory, tuning per node.",
+    "Load balancer must be L7-aware; L4 round-robin doesn't work.",
+    "Reconnect storms after any gateway failure — must be designed for.",
+    "No delivery guarantees without app-level acks; TCP alone doesn't cut it.",
+  ]}
+  realWorld="Slack handles ~10M concurrent WebSocket connections during peak hours with their own custom gateway (Kaja). Discord serves ~15M concurrent connections on Elixir-based gateways (Phoenix), with per-node capacity around 1-2M. Twitter's streaming API runs on top of Finagle, handling 500k+ concurrent clients. In each case, the sticky-routing + pub/sub-backbone pattern is universal."
+/>
+
+## Interview pitfalls
+
+- Treating a WebSocket connection as 'just like a request.' It's a long-held resource.
+- L4 load balancing in the design. WebSocket needs L7 or at least connection affinity.
+- No reconnect story. Reconnect storms are the typical failure mode.
+- Assuming TCP guarantees delivery. The client disconnecting mid-message is common; app-level acks are the fix.

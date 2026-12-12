@@ -1,0 +1,87 @@
+---
+slug: outbox-pattern
+title: Outbox Pattern
+level: LLD
+difficulty: Intermediate
+tags: [messaging, consistency, dual-write]
+prerequisites: [event-driven-architecture]
+summary: Chirp's `post_created` event reached five of its six downstream consumers. Analytics never heard. The outbox pattern makes the database and the broker share one commit so this can't happen.
+---
+
+Three months after Chirp closed its Series B, Jordan Reyes — the data engineer who had joined to clean up multi-region — ran a reconciliation query between the posts table and the analytics warehouse. Twelve thousand posts in the last week existed in the database but had never surfaced in analytics. No error log, no alert. The broker had just missed them.
+
+Walking back through the code, Jordan found the shape of the bug: the post service updated Postgres, then called `broker.publish(event)`. Sometimes the publish failed silently — a timeout, a retry exhausted — and the system had no way to know. The database and the broker disagreed with each other, and nobody was auditing the disagreement.
+
+The outbox pattern is the fix. It makes the write to the database and the write of the event the same transaction, so they can only succeed together.
+
+## The problem it solves
+
+You want to update a database and publish an event. Naively:
+
+```ts
+await db.update(...)
+await broker.publish(event)   // ← what if this throws?
+```
+
+If the second call fails, you have a silent divergence: the DB says the order is paid, the rest of the system never hears about it. Swap the order and it's just as bad in reverse.
+
+This is **the dual-write problem**, and it has no local solution. The outbox pattern makes it a one-write problem.
+
+## The pattern
+
+1. Define an `outbox` table in the same database.
+2. Every write that should emit an event also inserts a row into `outbox` in the same transaction.
+3. A background **relay** reads `outbox`, publishes to the broker, marks rows as sent.
+
+```sql
+BEGIN;
+  UPDATE orders SET status = 'paid' WHERE id = $1;
+  INSERT INTO outbox (id, topic, payload, created_at)
+  VALUES (gen_random_uuid(), 'order.paid', $event_json, NOW());
+COMMIT;
+```
+
+The DB commit is atomic. Either both happen or neither does. The broker is now downstream of the outbox, not the application.
+
+## The relay
+
+Three flavors, in order of operational complexity:
+
+### 1. Polling relay (simplest)
+
+A worker runs `SELECT ... FROM outbox WHERE sent_at IS NULL ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED` on a loop. Publishes, then `UPDATE sent_at = NOW()`. Works everywhere.
+
+### 2. Change Data Capture (CDC)
+
+Debezium / Airbyte tails the Postgres WAL, publishes outbox inserts directly to Kafka. No application code. Scales well.
+
+### 3. Listen/notify
+
+Postgres `LISTEN/NOTIFY` wakes the relay on new rows — the relay queries as in (1) but doesn't poll on an interval. Nice for low latency without CDC infrastructure.
+
+## Pairing with the consumer
+
+The relay delivers **at-least-once**. The broker may redeliver on retry. The consumer must be [idempotent](/topic/idempotent-consumer) — usually by deduping on the `outbox.id`, which travels as the event id.
+
+<ProsCons
+  pros={[
+    "Solves dual-write without 2PC.",
+    "Pure application pattern — works on any DB that supports transactions.",
+    "Outbox table doubles as an audit log of emitted events.",
+    "Decouples application latency from broker latency.",
+  ]}
+  cons={[
+    "Operational: you now have a relay to monitor, backlog alerts to tune.",
+    "Extra DB write per event. Pay attention to vacuum/compaction on the outbox table.",
+    "Ordering across keys is not preserved by the polling relay unless you serialize — use CDC for strict per-key order.",
+    "Events may lag the DB during relay outages. Consumers must tolerate it.",
+  ]}
+  realWorld="Shopify's order pipeline uses an outbox. During a Redis-backed broker outage, the outbox grew to tens of millions of rows; when the broker came back, the relay drained it. Nothing was lost. The alternative — blocking order writes on broker availability — would have taken checkout down."
+/>
+
+## Common mistakes
+
+- **Shared outbox table across services.** Each service owns its own. Cross-service coupling defeats the point.
+- **Deleting rows immediately after publish.** Soft-delete (`sent_at`) or move to an archive table. The log is valuable.
+- **Forgetting to monitor the relay.** The outbox table size is your most important health metric. A growing outbox means events are not being published.
+- **Using the outbox as a job queue.** It's for events — immutable facts. Jobs belong in a job queue.

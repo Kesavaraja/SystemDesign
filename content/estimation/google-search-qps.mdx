@@ -1,0 +1,25 @@
+---
+slug: google-search-qps
+title: Google Search — queries per second
+prompt: Google serves ~3 trillion searches per year (rough industry estimate). Estimate average queries/sec, peak queries/sec (assume peak is 3× average due to geographic time-zone concentration), and the aggregate CPU work if a single query takes ~100ms of equivalent CPU time at the index layer.
+expectedRange: 100-300k qps peak
+category: qps
+hints:
+  - Searches/year divided by seconds in a year.
+  - CPU-seconds = QPS × ms per query.
+---
+
+## Reference working
+
+- 3 × 10¹² searches/year
+- Seconds per year: 365 × 86,400 ≈ 3.15 × 10⁷
+- Average QPS: 3×10¹² / 3.15×10⁷ ≈ **~95k QPS average**
+- Peak (3×): **~280k QPS peak**
+- CPU time: 280k × 0.1s = **28,000 CPU-seconds per second = 28,000 cores busy** just for search at the index layer
+
+## What strong answers add
+
+- Query fan-out: one user query fans out to ~1000 index shards in parallel. Each shard takes ~10ms. The 100ms budget is end-to-end, not per-shard. Actual aggregate index work is more like **28k × 1000 = 28M index operations/sec**.
+- Caching does most of the work: repeat queries ("weather"), auto-complete prefix matches, and news/entity boxes hit caches at the edge long before the index.
+- Search traffic has strong daily/weekly patterns. Peak is during work hours in whichever timezone is awake; near-continuous somewhere.
+- Compare: Twitter/X does ~5-10k tweets/sec; Google does **30× that many searches per second**. Search is massive by comparison.

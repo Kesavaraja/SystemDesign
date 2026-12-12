@@ -1,0 +1,173 @@
+---
+slug: lsm-tree
+title: LSM Tree (Log-Structured Merge)
+level: LLD
+difficulty: Expert
+tags: [storage, data-structures, write-heavy]
+prerequisites: [caching-strategies]
+summary: Writes to memory, batch-flush to sorted files on disk, merge in the background. The storage engine that powers Cassandra, HBase, RocksDB, LevelDB, and the backend of modern databases.
+nextLevel:
+  - b-tree
+  - write-ahead-log
+---
+
+## The pitch
+
+Traditional B-trees: every write mutates a leaf page on disk, scattered seeks. Bad for write-heavy workloads.
+
+LSM trees: writes go to an in-memory structure (memtable), fast. When it fills, flush to disk as a sorted immutable file (SSTable). Merge files in the background to keep read cost bounded.
+
+**Writes are sequential, batched, and log-structured. That's where the throughput comes from.**
+
+## The three layers
+
+```
+┌─────────────────────────────────┐
+│ Memtable (in-memory sorted)     │  ← writes land here
+│  skip list or red-black tree    │
+└──────────────┬──────────────────┘
+               │ flush when full (~64 MB)
+               ▼
+┌─────────────────────────────────┐
+│ Level 0: recent SSTables        │  ← overlapping key ranges
+│  (small, numerous)              │
+└──────────────┬──────────────────┘
+               │ compaction
+               ▼
+┌─────────────────────────────────┐
+│ Level 1: non-overlapping ranges │  ← ~10× size of L0
+└──────────────┬──────────────────┘
+               ▼
+┌─────────────────────────────────┐
+│ Level 2 ... (~10× previous)     │
+└─────────────────────────────────┘
+```
+
+- **Memtable**: sorted in memory. Fast inserts.
+- **WAL**: every memtable write is also appended to a [write-ahead log](/topic/write-ahead-log) for durability.
+- **SSTable** (Sorted String Table): immutable sorted file. Flushed memtable + compaction output.
+- **Levels**: each ~10× the previous. Compaction moves data down the levels.
+
+## The write path
+
+```
+PUT(key, value)
+  │
+  ├─► Append to WAL (fsync)
+  │
+  └─► Insert into memtable (in-memory sorted structure)
+
+When memtable exceeds threshold:
+  │
+  ├─► Memtable becomes immutable
+  ├─► New empty memtable created
+  └─► Background thread flushes immutable memtable to L0 SSTable
+```
+
+## The read path
+
+```
+GET(key)
+  │
+  ├─► Check memtable (and immutable memtable if any)
+  │     Hit → return value
+  │     Miss → next
+  │
+  ├─► Check L0 SSTables (newest to oldest)
+  │     Each file has a Bloom filter — skip quickly if key absent
+  │     Each file has an index — binary search to locate
+  │
+  └─► Check L1, L2, ... SSTables in order
+      Bloom filter skip → index → block read
+```
+
+A read may touch every level. **Bloom filters per SSTable** (see [probabilistic counters](/topic/probabilistic-counters)) are the critical optimization — most SSTables don't contain the key, Bloom says "skip," no disk I/O.
+
+## Compaction — the background job
+
+SSTables accumulate. Reads slow down. Compaction merges them:
+
+- **Leveled compaction** (RocksDB default): keys in L_n are non-overlapping ranges. Compaction picks one L_n SSTable, merges with overlapping L_{n+1} SSTables. Write amplification higher, read latency predictable.
+- **Tiered compaction** (Cassandra default): many SSTables per level; compacted when a level has N files. Write amplification lower, read latency higher.
+- **Size-tiered**: compact SSTables of similar size together. Original Cassandra approach.
+
+Compaction is CPU and I/O heavy. Running too hard degrades user latency. Running too soft lets reads slow down. Tuning compaction is a rite of passage for any LSM operator.
+
+## Write amplification
+
+Each piece of data gets written multiple times across its lifetime:
+1. WAL (1×).
+2. Memtable flush to L0 (1×).
+3. Compaction L0 → L1 (1×).
+4. Compaction L1 → L2 (1×).
+5. ...
+
+Total: a single logical write results in 10-50× physical writes over the data's lifetime. Fine on SSDs; a problem on HDDs; critical on cloud SSDs with IOPS quotas.
+
+## Read amplification
+
+A single GET might read:
+- Memtable (in RAM, free).
+- ~5-10 SSTables across levels (Bloom-skipped mostly, but some reads).
+- Maybe 1-2 actual disk reads if Bloom false-positives line up.
+
+Worst case: all levels, all files, all read. Mitigated by Bloom filters + level non-overlap invariant.
+
+## Space amplification
+
+Deletes are tombstones (markers). The deleted key still exists until compaction physically removes it. Updates are new writes; the old version lives until compaction. During peak, 2-3× logical space is used.
+
+## When to pick LSM over B-tree
+
+| | LSM | [B-tree](/topic/b-tree) |
+|---|---|---|
+| Write throughput | ✅ 10-100× | ❌ |
+| Read latency | ⚠️ | ✅ |
+| Space usage | ⚠️ (amplification) | ✅ |
+| Range scans | ✅ (sorted files) | ✅ (sorted index) |
+| Point queries | ⚠️ (Bloom + multiple files) | ✅ (single path) |
+| Backup/restore | ✅ (immutable files) | ⚠️ |
+
+- **Write-heavy, batch-tolerant** (time series, logs, telemetry): LSM.
+- **Read-heavy OLTP** (banking, CRUD apps): B-tree (Postgres, MySQL).
+- **Both** (modern mixed workload): either works; LSM wins at scale, B-tree wins on simplicity.
+
+## Key implementations
+
+- **LevelDB** (Google, 2011) — original canonical embedded LSM.
+- **RocksDB** (Facebook fork of LevelDB, 2013) — production-grade, widely embedded.
+- **Cassandra** — distributed LSM database with per-node LSM storage.
+- **HBase** — LSM on HDFS.
+- **InfluxDB**, **TimescaleDB** — time series on LSM.
+- **ScyllaDB** — Cassandra with C++ LSM rewrite, 10× throughput.
+
+## Common operational issues
+
+- **Compaction keeps up with writes?** If not, pending SSTables accumulate; reads degrade; eventually, writes stall.
+- **Bloom filter sized correctly?** Too small → false positives → wasted reads. Rule: 10 bits per key.
+- **Memtable too small?** Flushes too often, many small L0 files, read amplification spikes.
+- **Memtable too large?** Takes forever to flush; WAL grows; recovery slow.
+- **Snapshot cost**: creating a snapshot requires pinning all current SSTables until snapshot released. Space can double.
+
+<ProsCons
+  pros={[
+    "Write throughput 10-100× vs B-tree on sequential-dominated workloads.",
+    "Immutable SSTables are easy to snapshot, backup, and replicate.",
+    "Bloom filters per SSTable keep point reads fast (~1 disk read in the common case).",
+    "Compression is natural — SSTables are sorted blocks, compress well.",
+  ]}
+  cons={[
+    "Write amplification 10-50× over data lifetime; SSD wear is real.",
+    "Read amplification worse than B-tree; mitigated by Bloom but never eliminated.",
+    "Compaction is a background workload that fights user traffic for I/O.",
+    "Operational tuning (compaction strategy, memtable size, Bloom sizing) is non-trivial.",
+  ]}
+  realWorld="RocksDB embeds in thousands of systems — CockroachDB, TiKV, YugaByte, ArangoDB, MyRocks (Facebook's MySQL storage engine), Kafka Streams state stores. Cassandra at Discord stores ~1T messages on LSM. ScyllaDB's C++ rewrite powers Discord's new message store and sustains millions of ops/sec per node. Every modern key-value store either is an LSM or has borrowed the pattern."
+/>
+
+## Interview pitfalls
+
+- Thinking LSM wins everywhere. Write-heavy, yes. Read-heavy OLTP, usually not.
+- Forgetting Bloom filters. Without them, reads scan every SSTable — unusable.
+- Treating compaction as free. It's a background workload that saturates disk when misconfigured.
+- No WAL mention. LSM without WAL = memtable losses on crash.

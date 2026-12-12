@@ -1,0 +1,79 @@
+---
+slug: weekend-mvp
+journey: chirp
+part: 1
+title: The weekend MVP
+chirpMoment: One developer, one laptop, 50 users. No distributed systems in sight.
+---
+
+Saturday morning, 9:14 AM, the coffee had gone cold twice already. Maya was sitting cross-legged on her studio floor because the desk chair had started making her left shoulder hurt, and the laptop was propped on a dictionary she'd been meaning to donate.
+
+On the whiteboard behind her — the one that leaned against the radiator, because the apartment was too small for a proper wall mount — she had drawn three boxes and two arrows. `Browser`. `Server`. `Postgres`. The arrows ran left to right. The whole system fit in a single marker stroke per connection.
+
+She'd been thinking about this product for a month. Short posts. Hashtags. Reverse-chronological timeline. No ads, no algorithm, no infinite scroll that made her thumb hurt. A product she wanted to use, which was, she'd read in some founder essay, the only product worth building on a Saturday.
+
+She named the directory `chirp-mvp` and ran `npm init`.
+
+**10:47 AM.** Users and posts and follows. Three tables. She wrote the migration in the small text editor she'd been using since her first internship, the one that colored keywords aggressively and did nothing else. The schema was so small she could hold all of it in her head without a diagram.
+
+```sql
+CREATE TABLE users  (id SERIAL PRIMARY KEY, handle TEXT UNIQUE, created_at TIMESTAMPTZ);
+CREATE TABLE posts  (id SERIAL PRIMARY KEY, author_id INT, body TEXT, created_at TIMESTAMPTZ);
+CREATE TABLE follows (follower_id INT, following_id INT, PRIMARY KEY (follower_id, following_id));
+```
+
+For the timeline she wrote the one query she'd been drafting in her head since Thursday evening on the bus ride home. It joined `posts` to `follows`, filtered by who you followed, ordered by time, took the top twenty. She pasted it into psql and watched Postgres answer in two milliseconds, which struck her as a borderline rude amount of speed. She'd fed it eleven posts.
+
+```sql
+SELECT id, author_id, body, created_at
+FROM posts
+WHERE author_id IN (SELECT following_id FROM follows WHERE follower_id = $1)
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+The React side came together in the afternoon the way React sides always did when the API shape had been nailed first. Compose at the top, timeline below, follow button on each profile. She deployed to a $5 VPS she'd rented two years ago for a different side project and never cancelled. The DNS switch took eleven minutes. She signed up as user #1. She posted *hello world*.
+
+Her phone, lying face down on the rug, buzzed. The notification email she'd wired up as the laziest possible check. *New chirp from maya*. She smiled at the ceiling for longer than she should have admitted to anyone.
+
+**Sunday, 11:30 PM.** She texted the link to her sister Lin, who was in Boston finishing a PhD and had agreed to be user #2 out of pure familial obligation. *lol ok*, Lin replied, and ten minutes later: *the handle box is in the wrong order on Firefox btw*. User #2 had filed a bug report before her first post. Maya made a small mental note and loved her sister more than usual.
+
+By Monday morning there were four users. A college friend. A friend of the college friend. A stranger who had somehow found it on IndieHackers and signed up with the handle `@gary`. Maya didn't know Gary. Gary followed her and posted *nice* on her hello-world chirp and did not post anything else for a month. She loved Gary too.
+
+She stood at the whiteboard that evening and looked at her three boxes and two arrows and tried to imagine what she *should* have built, if she'd been taking the thing seriously from the start.
+
+She would have wanted a Redis in there, probably. A cache layer in front of Postgres. A load balancer pointed at two app servers, for redundancy. Maybe a CDN. Maybe a queue, so that side effects — welcome emails, image resizing, eventual search indexing — would not block the request. The architecture diagram she *should* have been drawing had roughly nine boxes and fourteen arrows. A respectable Series-A diagram. The kind of diagram that got nodded at.
+
+The thing was: none of those boxes would have made Chirp any faster today. Postgres was serving requests in two milliseconds. The one VPS was running at five percent CPU. A cache in front of a two-millisecond query was a cache that sometimes returned stale data to make something already imperceptibly fast still imperceptibly fast. A load balancer in front of a server running at five percent CPU was a load balancer whose only job was to add a hop.
+
+Each of those boxes was also a thing she would have had to operate. A thing that could break at 2 AM. A thing whose logs she'd need to check when something downstream was wrong. A thing whose failure modes she'd need to understand before she understood what the product even *was*.
+
+She erased the imaginary diagram and left the three real boxes up.
+
+**Tuesday.** She wired up signups through a small landing page and posted the link on a subreddit about writing. Twenty-three people signed up in a day. By the end of the first week she had fifty. Fifty felt, improbably, like a lot.
+
+She wrote herself a list of things she was *not* going to do yet.
+
+- No cache. Nothing was slow.
+- No load balancer. One box handled twenty requests a second at five percent CPU.
+- No denormalization. The join was fast at this size.
+- No queue. Everything ran synchronously in the request handler, and nobody had noticed.
+- No microservices. Chirp was one file. Well, nine files. But one deploy.
+
+She looked at the list and then at the architecture on the whiteboard and realized she was looking at the same list. Every absent box was a decision she'd made without naming it. A tax she wasn't paying.
+
+There was a version of this story where she pre-built every piece of future infrastructure "because Chirp will scale someday." That version of the story ended in month six with a half-built sharding layer, a Redis cluster she couldn't operate, and no actual users. The story she was in instead ended, this Saturday, with fifty people posting about their weekends to a server small enough she could `ssh` into it and read the logs scroll by.
+
+**Friday evening.** She stood in front of the whiteboard with a fresh marker and drew one more thing. A thin line underneath the architecture, labeled *good enough for*: `50 users`. She drew a second line a little lower: `500?`. She drew a third line, further down, and wrote next to it a question mark. Then she capped the marker and sat down.
+
+The scaling patterns were out there — fan-out, shards, caches, brokers, replicas, pools. She'd read about most of them in papers and watched talks about the rest. None of them were hers to worry about yet. None of them would improve what she had today. All of them would cost her the one asset that mattered right now, which was the ability to think a new feature and ship it by sunset.
+
+Boring code. One box. Fifty users. The right engineering decision. Not a compromise. Not a shortcut. The thing itself.
+
+She shut the laptop and went to bed.
+
+She did not yet know that in nineteen days a stranger named `yolo_at_scale` would submit Chirp to Hacker News at 8:17 AM Pacific, nor that by 8:40 the single VPS would be at one hundred percent CPU and climbing. She did not yet know she would spend that morning on the floor of the same studio apartment, laptop on the same dictionary, trying to remember exactly what Cloudflare's control panel looked like.
+
+She did know the whiteboard would get bigger. She had, in fact, already picked out the one she wanted. She could not yet afford it.
+
+**What's next**: traffic finds you. Usually sooner than you planned.

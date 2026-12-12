@@ -1,0 +1,122 @@
+---
+slug: observability-golden-signals
+title: Observability — Golden Signals, RED, USE
+level: HLD
+difficulty: Beginner
+tags: [observability, metrics, monitoring]
+prerequisites: [load-balancing]
+summary: Three frameworks for what to measure. Pick the one that fits your workload. Measure *those* obsessively. Everything else is noise until a specific incident proves otherwise.
+nextLevel:
+  - slos-and-error-budgets
+  - circuit-breaker
+---
+
+## Three telemetry pillars
+
+All modern observability sits on three data types:
+
+- **Metrics** — numbers sampled over time. Counts, rates, histograms. Cheap, aggregated, perfect for dashboards and alerts. Prometheus, VictoriaMetrics.
+- **Logs** — structured text events. Expensive, searchable, perfect for forensics. ELK, Loki.
+- **Traces** — one span per unit of work, linked across services. Expensive, perfect for latency debugging. Jaeger, Tempo.
+
+Each answers a different question. Metrics tell you *something's wrong*. Logs tell you *what happened*. Traces tell you *where in the call graph it happened*.
+
+## The three frameworks
+
+### Golden Signals (Google SRE)
+
+Best for: **user-facing services**.
+
+Four signals:
+1. **Latency** — how long requests take. Track p50, p95, p99 separately. Average is useless.
+2. **Traffic** — request rate. Baseline for comparing anomalies.
+3. **Errors** — failures per unit of work. Not just 5xx — business-logic failures too.
+4. **Saturation** — how full the system is. Queue depth, CPU utilization, memory pressure.
+
+Dashboard rule: these four signals should be the first thing every engineer sees for every service.
+
+### RED method (Weaveworks)
+
+Best for: **request-driven services** (same as Golden Signals, slimmer).
+
+Three signals:
+1. **Rate** — requests per second.
+2. **Errors** — errors per second.
+3. **Duration** — distribution of latencies.
+
+RED is what Golden Signals becomes when you drop saturation (because the underlying infrastructure often reports saturation separately).
+
+### USE method (Brendan Gregg)
+
+Best for: **resources, not requests** — CPUs, disks, networks, databases.
+
+Three signals per resource:
+1. **Utilization** — % busy.
+2. **Saturation** — queued work beyond capacity.
+3. **Errors** — resource-level errors (disk I/O errors, packet drops).
+
+Pair RED on your services with USE on your infrastructure. Together, they cover both sides.
+
+## Measuring latency correctly
+
+- **Averages are useless.** 99 requests at 10ms + 1 at 10s = average 110ms. The user hitting the 10s request doesn't care about the average.
+- **Percentiles, not averages.** p50 (median), p95, p99, p99.9. Each tells a different story.
+- **Histograms, not percentiles.** Store histograms, compute percentiles at query time. Prometheus `histogram_quantile()` is the industry standard.
+- **Per-endpoint, per-tier.** One slow endpoint is lost in overall p99.
+
+## The cardinality problem
+
+Metrics cost per unique label combination. If you label `(user_id, endpoint, region)` and have 10M users, you have 10M × endpoints × regions distinct series. Prometheus will OOM.
+
+Rules:
+- User IDs, request IDs, trace IDs → **logs**, not metric labels.
+- Endpoint, HTTP method, status code → metric labels.
+- Country, service name, pod name → metric labels.
+- Anything unbounded → not a metric label.
+
+## Tracing in practice
+
+A trace = a tree of spans. Each span = one unit of work. Trace ID propagates across services via headers (W3C Trace Context: `traceparent`).
+
+Sampling is the hard part:
+- **Head-based**: decide at the start of the trace. Simple, but you miss the interesting 1% of errors buried in 99% of success.
+- **Tail-based**: wait for the trace to finish, sample based on outcome. Expensive — you buffer everything briefly — but you catch the rare errors.
+- **Per-endpoint rates**: critical endpoints at 100%, background at 1%.
+
+Modern tracing (OpenTelemetry) exports to multiple backends. The instrumentation is the hard part; the backend is swappable.
+
+## Logs — minimize, structure, index
+
+- **Structured logs only.** JSON, key-value. `grep` is a last resort, not a strategy.
+- **Correlate with trace ID.** Every log line that's part of a request includes the trace ID.
+- **Levels matter.** DEBUG in production = log explosion. INFO for normal flow, WARN for recoverable issues, ERROR for broken.
+- **Cost-conscious.** Full-text log search at scale is $$$. Most logs never queried. Retain hot (7 days) + cold (30 days) + archive (longer).
+
+## The alerting trap
+
+Alert on symptoms (user-visible), not causes (internal). "CPU is 90%" is a cause; "p99 latency exceeds 500ms" is a symptom. Alerting on causes produces noise; alerting on symptoms reaches on-call precisely when users suffer.
+
+Pair with [SLOs and error budgets](/topic/slos-and-error-budgets) — alert when you're burning your budget faster than you can replenish it, not on raw thresholds.
+
+<ProsCons
+  pros={[
+    "Golden Signals / RED / USE give a 15-minute framework for what to measure — stops dashboards from being a random collection of graphs.",
+    "Histograms + percentiles over averages is the single best latency-measurement decision.",
+    "OpenTelemetry standardizes instrumentation across languages and backends.",
+    "Alerting on symptoms (user-visible) reduces on-call noise 10×.",
+  ]}
+  cons={[
+    "Cardinality is unforgiving — one mislabeled metric OOMs Prometheus.",
+    "Trace sampling is a lossy compression; tail-based sampling is expensive to run.",
+    "Log volume costs money — most teams over-log and under-review.",
+    "Observability tooling itself is a system that needs observability — meta problems multiply.",
+  ]}
+  realWorld="Google's SRE book codified Golden Signals; every modern service observability stack traces back to it. Netflix runs Atlas for metrics (native TSDB) at ~2B data points/day. Honeycomb popularized high-cardinality event-based observability; their critique of pre-aggregated metrics shifted the industry toward structured events. Datadog, Grafana Cloud, and New Relic are the dominant commercial platforms; the OpenTelemetry standard is making them more interchangeable."
+/>
+
+## Interview pitfalls
+
+- 'We'll monitor CPU and memory.' That's USE at the OS level only. What about requests?
+- Averages for latency. 'p99.9 is what matters' is the correct answer.
+- Alerting on causes. 'CPU > 80%' alerts when nothing is wrong.
+- Metrics with unbounded cardinality. One user_id-labeled metric breaks production monitoring.

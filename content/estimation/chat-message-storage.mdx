@@ -1,0 +1,33 @@
+---
+slug: chat-message-storage
+title: Chat app — message storage for one year
+prompt: A chat app has 50M MAU. Average user sends 20 messages per day. Average message is 100 bytes (metadata) + 50 bytes (text content). Estimate one year of message storage with 3× replication. Then estimate the write QPS at peak.
+expectedRange: Storage 150-500 TB, peak write 50k-200k QPS
+category: storage+throughput
+hints:
+  - MAU, not DAU. Not every MAU is active daily.
+  - Message size includes metadata (sender, recipient, timestamp, server_seq).
+  - Peak messaging traffic skews hard toward evening in each timezone.
+---
+
+## Reference working
+
+**Storage**
+
+- Assume DAU ≈ 50% of MAU = 25M DAU
+- Daily messages: 25M × 20 = **500M messages/day**
+- Size per message: 150 bytes
+- Yearly: 500M × 365 × 150 bytes = **~27 TB raw**
+- With 3× replication: **~81 TB**
+- Plus indexes, metadata tables, delivery receipts: **round to ~150 TB**
+
+**Peak write QPS**
+
+- Average: 500M / 86,400 ≈ 5,800 writes/sec
+- Peak (evening across timezones, 4–5× average): **~25k–30k writes/sec**
+
+## What strong answers add
+
+- Note that this doesn't include media — a chat app sending 2 photos/user/week could 10× the storage.
+- Hot/cold tiering: last 30 days on SSD, older on cheaper storage.
+- Group chats multiply the write cost on the fanout path; fanout-on-read avoids this for large groups.

@@ -1,0 +1,24 @@
+---
+slug: uber-driver-location-writes
+title: Uber — driver location index writes per second
+prompt: Uber has ~10M active drivers globally. At peak hours, ~20% are online. Each online driver pings their location every 4 seconds while active. Estimate peak writes/second to the driver location index. Then estimate the RAM footprint if each driver record is ~500 bytes.
+expectedRange: 400-700k writes/sec
+category: qps
+hints:
+  - Active drivers at peak × updates per driver per second.
+  - RAM = online drivers × record size.
+---
+
+## Reference working
+
+- Online drivers at peak: 10M × 0.2 = **2M online**
+- Ping rate: 1 ping / 4 s = 0.25 pings/s/driver
+- Peak writes/sec: 2M × 0.25 = **500k writes/sec**
+- RAM footprint: 2M × 500 B = **1 GB** — fits on a single server; routing is for availability, not capacity
+
+## What strong answers add
+
+- The index is read-heavy too: every rider request triggers ~1 range query returning 10-30 candidate drivers. At 5k ride requests/sec peak, that's modest read load (5-10k query/sec) but the queries themselves aren't point lookups.
+- Writes concentrate on densely-populated H3 cells (Manhattan, Mumbai). Even write distribution requires cell-level sharding with hotspot awareness — see [hot-key mitigation](/topic/hot-key-mitigation).
+- The index is in-memory (Redis sorted sets per cell) — persistence is not required because a driver missing for >10s is already considered offline and re-added on next ping.
+- Mobile apps' GPS pings can batch locally when network is poor — expect bursts when a driver reconnects after a 2-minute gap.

@@ -1,0 +1,59 @@
+---
+slug: event-driven-architecture
+title: Event-Driven Architecture
+level: HLD
+difficulty: Intermediate
+tags: [messaging, async, decoupling]
+prerequisites: [sync-vs-async-communication]
+summary: Producers emit facts. Consumers react on their own clock. Great for scale, murder to debug.
+nextLevel:
+  - idempotent-consumer
+  - outbox-pattern
+  - rate-limiter-token-bucket
+---
+
+## The shape
+
+Instead of service A calling service B directly, service A publishes an **event** ("OrderPlaced") to a broker. Any number of consumers subscribe. A doesn't know who listens.
+
+Events are facts in past tense: *OrderPlaced*, *PaymentCaptured*, *UserDeleted*. Not commands, not RPCs. The schema travels with the event; the subscriber list doesn't.
+
+## When it earns its keep
+
+- You have 3+ downstream workflows that react to the same change.
+- Those workflows deploy, scale, and fail independently.
+- You need to add new consumers (analytics, search indexing, ML features) without touching the producer.
+
+## When it's overkill
+
+- One producer, one consumer. A direct call is cheaper.
+- Low volume (< a few events/sec). A cron job is cheaper.
+- Your team is small enough that one debugger-session-across-five-services is a tax, not a feature.
+
+<ProsCons
+  pros={[
+    "Producers and consumers scale and deploy independently.",
+    "Natural fan-out — add a consumer, zero changes upstream.",
+    "Broker absorbs bursts; downstream catches up.",
+    "Event log doubles as an audit trail and a replay source.",
+  ]}
+  cons={[
+    "Debugging spans processes, machines, and time. Tracing is non-negotiable.",
+    "Message ordering is weak by default — per-partition only (Kafka) or none (SQS standard).",
+    "Exactly-once is a lie you tell yourself; design for at-least-once + idempotency.",
+    "Schema evolution is now a cross-team contract problem.",
+  ]}
+  realWorld="Uber's trip state (requested → matched → started → completed) is published as events. Dispatch, surge pricing, driver payouts, rider receipts, and ML feature pipelines all consume independently. A bug in the receipts service never blocks dispatch."
+/>
+
+## Design decisions you must make
+
+1. **Broker:** Kafka (durable, replay) vs. SQS/Pub-Sub (managed, no replay) vs. in-memory (NATS). Pick based on retention and replay needs.
+2. **Delivery semantics:** at-most-once (cheap, lossy), at-least-once (default — pair with [idempotent consumers](/topic/idempotent-consumer)), "exactly-once" (vendor-specific sleight of hand).
+3. **Ordering:** none, per-partition, or global. Each costs latency.
+4. **Schema contract:** Avro / Protobuf with a schema registry if you expect multiple consumers. JSON if you expect one.
+5. **Poison messages:** every consumer needs a [dead-letter queue](/topic/rate-limiter-token-bucket) policy and manual replay tools.
+
+## The failure mode to rehearse
+
+A consumer crashes mid-processing after a side effect. On retry, the side effect happens twice. Your fix is at the LLD level: an [idempotent consumer](/topic/idempotent-consumer) keyed on `event_id`, plus an [outbox](/topic/outbox-pattern) on the producer so the event isn't lost if the producer crashes between its own commit and its publish.

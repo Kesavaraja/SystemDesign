@@ -1,0 +1,81 @@
+---
+slug: fan-out-write-vs-read
+title: Fan-out on Write vs on Read
+level: HLD
+difficulty: Intermediate
+tags: [feeds, scalability, write-amplification]
+prerequisites: [caching-strategies]
+summary: When Alice tweets, do you write to every follower's timeline (expensive writes, cheap reads) or compute each follower's feed at read time (cheap writes, expensive reads)? The hybrid is what everyone ships.
+nextLevel:
+  - hot-key-mitigation
+  - sharding-strategies
+---
+
+## The two shapes
+
+**Fan-out on write (push).** When Alice posts, the system writes a copy of her post into every follower's inbox/timeline. Read is cheap — "give me my timeline" is one range scan. Write is expensive — one post with 1M followers = 1M inserts.
+
+**Fan-out on read (pull).** Alice's posts stay in her own outbox. When Bob opens his timeline, the system queries every account Bob follows, merges, ranks. Write is cheap — one insert per post. Read is expensive — follow-count queries per timeline load.
+
+## Doing the math
+
+Say 300M users, 500M tweets/day, average follower count 300, 95th percentile follower count 10M (celebrities).
+
+**Pure write-fan-out.** 500M × 300 = 150B timeline writes/day. For a celebrity: 10M writes from one tweet, concentrated in a few seconds. Writer is now the hot path; the DB wants to spontaneously combust.
+
+**Pure read-fan-out.** Timeline reads: assume each user opens the app 20 times/day = 6B reads. Each read fetches posts from `follows` = 300 accounts on average. That's 1.8T account-reads/day. Not better.
+
+Neither pure strategy survives at scale. Everyone ships the hybrid.
+
+## The hybrid everyone ships
+
+- **Default case: fan-out on write.** Most users have < 10k followers. Writing to 10k inboxes costs microseconds and totally covers 95% of posts.
+- **Celebrity case: fan-out on read.** For accounts above a threshold (Twitter uses ~10k followers as the cutoff), skip the fan-out. Store the post in the celebrity's outbox only. At timeline read, merge: (your pre-materialized timeline) ⊕ (celebrity outboxes you follow).
+- **Mixing threshold.** Pick the follower count where write cost (`followers × write_time`) exceeds expected read savings. Twitter's number has crept down over time as read volume grew.
+
+```
+Alice tweets → is Alice a celebrity (followers > 10k)?
+                yes → append only to Alice's outbox
+                no  → fan-out: append to each follower's timeline
+
+Bob opens app → read Bob's timeline (precomputed) +
+                merge recent posts from celebrities Bob follows
+```
+
+## What makes this hard
+
+- **Threshold flapping.** A user's follower count crosses the threshold overnight. Now some of their followers have cached posts (from pre-threshold fan-out) and some will see them via merge (post-threshold). Backfill carefully or accept temporary inconsistency.
+- **Ranking.** Chronological feeds are easy. Ranked feeds (Twitter For You, Instagram Explore) need a ranking service that sees many more candidates than the user sees — the "candidate generator → ranker" split is universal.
+- **Deletions.** Alice deletes a tweet. If it was fan-out-on-write, you have 10k rows to delete (or mark). If it was read-fan-out, you delete one row and it disappears everywhere. Operationally simpler on the read side.
+- **Timeline storage.** A materialized timeline per user is a lot of storage. 300M users × 1000 posts cached = 300B rows. You cap: retain last N posts, oldest get evicted, fetch from outbox on scroll.
+
+## When to pick each
+
+| Pattern | Fits when | Doesn't fit when |
+|---|---|---|
+| **Write fan-out** | Low follower counts, chronological, high read:write ratio | Celebrities, >10k followers, feeds that must be ranked fresh |
+| **Read fan-out** | Low read volume, deep history, few writes | High DAU, strict latency budgets |
+| **Hybrid** | Large skew between most users and celebrities (power law) | Uniform follower distribution — rare in practice |
+
+<ProsCons
+  pros={[
+    "Write fan-out gives O(1) timeline reads — the whole point of a materialized feed.",
+    "Read fan-out gives constant-time writes, naturally handles deletes.",
+    "Hybrid caps the celebrity write explosion while keeping the common case fast.",
+    "The split threshold is a tunable lever — you can adapt to traffic shifts without re-architecting.",
+  ]}
+  cons={[
+    "Hybrid merge at read time adds latency; the ranker must stay within budget.",
+    "Timeline storage for write fan-out is enormous — eviction policy becomes critical.",
+    "Threshold crossings produce transient inconsistencies hard to notice in tests.",
+    "Ranking adds a whole second pipeline (candidate generation + scoring + re-ranking), which has its own scaling story.",
+  ]}
+  realWorld="Twitter runs the hybrid — materialized home timelines in Redis for most users, celebrity outboxes merged at read time. Their 2013 'Fanout at Scale' talk nailed the design; the threshold is roughly 10k followers. Instagram Feed is similar: push for close-connection posts, pull for larger graph queries. Facebook moved from pure push in 2010 to rank-on-read because the ML ranking pipeline couldn't run on pre-materialized timelines without blowing storage."
+/>
+
+## Interview pitfalls
+
+- Reaching for one strategy. Say 'hybrid' or lose a point.
+- Not quantifying the write amplification for celebrities — the whole reason the hybrid exists.
+- Ignoring deletion and edit — they cost one row on read fan-out, N rows on write fan-out.
+- Forgetting ranking. A 2026 timeline is not reverse-chronological; the merge has to feed a ranker.

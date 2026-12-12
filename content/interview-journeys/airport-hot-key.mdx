@@ -1,0 +1,40 @@
+---
+slug: airport-hot-key
+title: The airport hot-key problem
+scenario: 400 drivers waiting at HAL airport. One zone key is molten. Fix it live.
+journeyRef: drift:hot-keys
+level: L5
+duration: 45 min
+---
+
+## The setup
+
+It's a Friday evening at HAL airport in Bengaluru. An international flight just landed. 400 Drift drivers are parked in the airport queue zone. Arjun's phone is buzzing. Meera, in the ops room downstairs, shows you the dashboard.
+
+> *"The 'airport-zone' key is at 97% CPU on shard three. Every driver status update is hitting it. Every rider ETA query is hitting it. The whole shard is on fire."*
+
+She hands you a laptop. You have 45 minutes before the next flight lands.
+
+## What a strong answer covers
+
+- **Diagnose before fixing.** Which operations hit the key? Reads (ETA queries), writes (location pings), or both? From how many clients? What's the actual bottleneck — CPU, network, lock contention? Don't start fixing until you can state this in one sentence.
+- **Short-term, in-flight mitigations:**
+  - **Client-side caching with jittered TTL.** ETA queries can tolerate 5–10 second staleness. Add a local cache with jittered TTL so 10,000 riders don't all miss the cache in the same tick.
+  - **Write combining at the driver.** Driver location pings every 2s — combine them at the edge to one update per 4–8s during queueing. The driver isn't moving much.
+  - **Read replica for ETA queries.** Reads are 90% of the traffic. Move them off the hot shard.
+- **Medium-term, structural fix:**
+  - **Key splitting.** `airport-zone` becomes `airport-zone:00` through `airport-zone:31`. Each driver hashes to a sub-key. Reads that need the whole zone fan out across sub-keys.
+  - **Single-flight for cache misses.** Prevent thundering-herd on cache expiry — only one request per sub-key refills the cache.
+- **Long-term, architecture:**
+  - **Proactive promotion of zones.** When a zone becomes dense (>N drivers), it auto-promotes to split keys and a dedicated reader. Zones that cool down get merged.
+  - **Separate the dispatch key from the aggregate key.** Dispatch wants the one best driver; the rider app wants an aggregate ETA. These are different queries and shouldn't share a key.
+
+## Probing questions
+
+- A VIP international flight brings a sudden spike of rider demand at 11 PM. Your mitigations are in place — what still breaks?
+- The drivers are gaming the system by moving one block out of the airport zone and back in to reset their queue position. Does your design incentivize this?
+- You added client caching. Now the ETAs are wrong by 10 seconds and riders complain. How much is too much?
+
+## One-line hint
+
+The hot key isn't one thing — it's three queries fighting over one row; split the queries before you split the key.

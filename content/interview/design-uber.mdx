@@ -1,0 +1,110 @@
+---
+slug: design-uber
+title: Design Uber
+prompt: Design a ride-sharing service. Riders request rides, drivers accept, the system matches them, tracks the trip, and handles payment. 10M active drivers globally, 100M rides/day, matching must happen within 3 seconds.
+summary: Geospatial matching at scale, a long-running workflow, surge pricing, and payment integration — every subsystem is its own interview.
+references:
+  - geospatial-indexing
+  - saga-pattern
+  - sharding-strategies
+  - hot-key-mitigation
+rubric:
+  - Named a geospatial index (H3 / S2 / geohash) with reasoning.
+  - Discussed the moving-object update rate for driver locations.
+  - Treated the trip as a saga with explicit compensations.
+  - Handled surge pricing and matching conflicts (two riders, one driver).
+  - Addressed hot-zone density in metros like Manhattan.
+  - Mentioned ETA computation as a separate service with caching.
+---
+
+## Numbers first
+
+- 10M active drivers globally, say 2M online at peak hour.
+- Driver location updates every 4 seconds → **500k updates/sec** at peak.
+- 100M rides/day ≈ 1,200 matches/sec average, maybe 5k/sec peak.
+- A match needs ~20 candidate drivers scored → **100k scoring events/sec** at peak.
+
+The dominant load is **driver location updates**, not matches. Design for 500k writes/sec to the geospatial index.
+
+## Geospatial index
+
+Use H3 (Uber's own work — see [geospatial indexing](/topic/geospatial-indexing)):
+
+- Driver position → H3 cell at resolution 9 (~150m cells).
+- Index: `cell_id → set of driver_ids with heartbeat < 10s`.
+- Redis sorted sets keyed by cell id, scored by heartbeat timestamp. Expire drivers automatically.
+
+On a rider request:
+1. Compute H3 cell of pickup.
+2. Fetch drivers in that cell + 1-ring (6 hexagonal neighbors) + optionally 2-ring.
+3. Filter by availability, vehicle type, driver-rider compatibility.
+4. Score by (distance + ETA + driver rating + anti-poach heuristics).
+5. Offer to top driver; on reject, offer to #2; on accept, lock the match.
+
+Latency budget: ~2 seconds from request to driver notification.
+
+## The match race condition
+
+Two riders request rides at the same corner at the same second. The algorithm picks the same best driver for both. Without a lock, both get matched to that driver.
+
+Fixes:
+- **Pessimistic lock** per driver during match evaluation. Short-held (< 1s). Redis `SET NX` on `driver:{id}:lock`.
+- **Optimistic accept** — the driver gets both offers, sees one first, accepts, the other sees "driver taken" and retries with the next best. Sometimes used in combination.
+- **Pre-reservation** — riders are offered driver candidates, driver is held in `reserved` state for 10 seconds, released if no accept.
+
+## Trip as a saga
+
+A trip is a long-running workflow spanning minutes to hours. See [saga pattern](/topic/saga-pattern).
+
+```
+requested → matched → driver_arrived → in_trip → completed → paid → reviewed
+   │           │           │              │          │          │
+   │           │           │              │          │          └ (payment compensation on refund)
+   │           │           │              │          └ (trip_cancel → refund if paid)
+   │           │           │              └ (ride_cancel → notify driver, no charge)
+   │           │           └ (no_show → cancellation fee)
+   │           └ (match_cancel → re-queue rider)
+   └ (user_cancel → just drop)
+```
+
+Each state transition is a local transaction; compensations are explicit business events. Temporal or Cadence is the usual orchestrator.
+
+## Surge pricing
+
+A pricing service, not a matching service. Inputs:
+- Demand (requests/minute in a cell/zone).
+- Supply (available drivers in cell/zone).
+- Historical baseline (what's normal for this time + day + location).
+
+Multiplier recomputed every 1-2 minutes per zone, broadcast to clients. Need a policy on pricing lock-in — most apps quote at request time and honor that quote even if surge changes mid-trip.
+
+## ETA computation
+
+Routing + traffic. Not something you build during the interview — but call out:
+- Routing service (OSRM, Valhalla, or Google Maps API).
+- Traffic data from historical + real-time driver location delta.
+- Caching for common OD (origin-destination) pairs — much cheaper than recomputing routes.
+
+## Data stores
+
+| Data | Where | Why |
+|---|---|---|
+| Driver positions (live) | Redis (sorted sets per H3 cell) | High write rate, TTL semantics, in-memory |
+| Trips (open) | DynamoDB or similar KV | Hot writes, lookups by trip_id |
+| Trips (historical) | Columnar DWH (BigQuery, Snowflake) | Analytics, billing, ML features |
+| User + driver profiles | Postgres, sharded by user_id | Low write rate, strong consistency |
+| Payments | Dedicated ledger — separate DB | Financial correctness is non-negotiable |
+
+## What I'd flag as risks
+
+- **Hot zones.** Manhattan at rush hour: cells with 500+ drivers. See [hot-key mitigation](/topic/hot-key-mitigation) — sub-divide hot cells dynamically or split by vehicle type.
+- **Split brain on match.** Network partition between match service instances → two matches for one driver. Must have a single authoritative lock per driver.
+- **Driver app on bad network.** Position updates delayed, driver thought offline, missed match. UX decision: accept match-by-nearest or drop.
+- **Cross-region ride** (San Francisco → Napa). The trip spans shard boundaries — the orchestrator holds the state, not the regional service.
+
+## Interview pitfalls
+
+- Treating driver location as a DB write. Redis sorted set per cell + TTL is the right primitive.
+- Ignoring the race condition. 'How do we prevent two riders getting the same driver?' is a guaranteed follow-up.
+- Treating the trip as one HTTP request. It's a multi-minute workflow — say 'saga.'
+- No pricing service. Surge is first-class, not an afterthought.

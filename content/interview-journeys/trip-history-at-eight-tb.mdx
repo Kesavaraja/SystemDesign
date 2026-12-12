@@ -1,0 +1,37 @@
+---
+slug: trip-history-at-eight-tb
+title: Sharding trip history at 8TB
+scenario: Drift's trip history is 8TB, writes are hot, reads are growing. Pick a shard key and defend it.
+journeyRef: drift:sharding
+level: L6
+duration: 45 min
+---
+
+## The setup
+
+Drift is three years in. Three cities become five, trip-history Postgres crosses 8TB. The team is Arjun, Priya (lead engineer, whiteboard owner), Rhea (now senior), Vikram (matching engineer), and Ravi (SRE lead). The shared concern isn't just size — it's query latency on trip-list-for-rider, trip-list-for-driver, and the data team's nightly ETL that locks half the cluster.
+
+Priya says *shard* in the tone that makes Arjun's stomach drop. You present the plan Thursday.
+
+## What a strong answer covers
+
+- **Candidate shard keys:**
+  - `trip_id` — even write distribution, but every "trips for rider" query fans out across all shards. Bad for the hottest read.
+  - `rider_id` — "trips for rider" is on-shard, fast. "Trips for driver" fans out. Driver-side analytics is painful.
+  - `driver_id` — inverse of above. Trips-for-driver is on-shard.
+  - **Hybrid: primary store sharded by `rider_id`, secondary read-view indexed by `driver_id`.** The pragmatic answer. Trips-for-rider is on-shard in the primary. Trips-for-driver reads from the driver-view, maintained asynchronously (CDC-backed, 1–2 second lag is fine for the use case).
+- **Time-bucketing within a shard.** Sub-partition each shard by month. Old months move to cold storage; hot queries hit recent partitions only. Pay-off: the nightly ETL scans cold partitions without blocking hot writes.
+- **Handling hot shards.** A city with 10x the trip volume of others will create a hot shard. Options: physical shards > logical shards (so a hot logical shard can move to its own physical node without reshuffling data); city-aware distribution (adaptive splitting of the heaviest city).
+- **The driver-view maintenance path.** CDC from the primary → stream processor → driver-sharded store. Explain idempotency, ordering, backfill. The view is eventually consistent; drivers see a trip in their history 1–2 seconds after it completes. State this as a product decision.
+- **Resharding without downtime.** Dual-write, backfill, consistency check (sample-based), cutover per shard, read-traffic bleed. Rollback plan: new reads can revert to the old primary while the new primary catches up.
+- **The analytics asymmetry.** The data team's ETL belongs on a replica or on an OLAP system fed by CDC, not on the OLTP primary. Separate the workloads at the storage layer.
+
+## Probing questions
+
+- A rider deletes their account (GDPR right-to-forget). Your shard key was `rider_id`. What happens in the driver-view?
+- Your biggest city is Mumbai. Mumbai is 3x the next city. How does your design keep Mumbai from becoming a single hot shard?
+- Six months after the migration, you need to add a country. What changes in your sharding strategy?
+
+## One-line hint
+
+Decide which query must be on-shard and build the second view asynchronously — not every read deserves to live in the primary.

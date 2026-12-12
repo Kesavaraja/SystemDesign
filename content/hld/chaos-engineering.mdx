@@ -1,0 +1,134 @@
+---
+slug: chaos-engineering
+title: Chaos Engineering
+level: HLD
+difficulty: Intermediate
+tags: [resilience, testing, reliability]
+prerequisites: [circuit-breaker]
+summary: Break things on purpose in production so they don't break for real at 3 am. Netflix invented it; every serious reliability team now does some form of it.
+nextLevel:
+  - slos-and-error-budgets
+  - bulkhead-isolation
+---
+
+## The idea
+
+> You cannot know whether your system is resilient until you break it. So break it, intentionally, under controlled conditions, before failure breaks it unexpectedly under real ones.
+
+Introduce real failures — kill instances, block network paths, inject latency, fail disks — in staging or production, measure what happens, fix what breaks. Over time, the set of possible failures you've survived grows; the set of surprise outages shrinks.
+
+## The five principles (from the Principles of Chaos Engineering manifesto)
+
+1. **Build a hypothesis about steady state.** Define what "normal" looks like numerically. Error rate < 0.1%, p99 < 200ms, checkout success > 99.5%.
+2. **Vary real-world events.** Simulate what actually happens — instance death, network partition, slow disk, DNS failure.
+3. **Run experiments in production.** Staging != prod. Real traffic, real dependencies, real users.
+4. **Automate continuously.** One-time chaos isn't chaos engineering; it's QA. Run experiments on a schedule.
+5. **Minimize blast radius.** Cancel if steady state degrades past a threshold. Never break production for real users.
+
+## The maturity ladder
+
+1. **Game days.** Humans schedule a failure, run it manually, write up findings. Monthly cadence.
+2. **Chaos toolbox.** Engineers can run specific experiments on-demand against pre-production (Chaos Monkey, Gremlin, AWS FIS).
+3. **Automated experiments against production.** Continuous, low blast radius (kill one pod, add 100ms latency to 1% of traffic). Netflix level.
+4. **Formal chaos as part of CI/CD.** Every deploy includes a chaos experiment; deploys blocked if the system fails.
+
+Most teams never get past level 2. Level 3 requires real operational maturity.
+
+## The experiment template
+
+```
+Hypothesis: We can tolerate losing one instance of service X without 
+            user-facing errors.
+
+Steady state: p99 latency < 200ms, error rate < 0.1% over 5 min baseline.
+
+Experiment: Terminate one random instance of X in region us-east-1.
+
+Duration: 10 minutes.
+
+Abort condition: error rate > 1%, OR p99 > 500ms sustained 60s.
+
+Measurement: compare steady-state metrics during and after the experiment.
+             Expected: brief blip during instance replacement, 
+             full recovery within 2 min.
+```
+
+The hypothesis is the whole thing. You're testing a belief: "we are resilient to X." You find out whether you're right.
+
+## Common failure classes to inject
+
+| Class | How | What it catches |
+|---|---|---|
+| Instance kill | Terminate pod/VM | Auto-recovery, load rebalance |
+| Network latency | Add 100ms-2s to responses | Timeouts, retry storms |
+| Network partition | Block traffic between services | Split-brain, consensus timeouts |
+| DNS failure | Reject DNS resolution | Hardcoded fallbacks, DNS cache behavior |
+| Slow disk | Throttle iops | DB timeouts, I/O queuing |
+| CPU saturation | Spin threads | HPA behavior, throttling |
+| Clock skew | Shift NTP by seconds | TLS cert validation, Kerberos, HLC |
+| AZ failure | Block an entire availability zone | Multi-AZ failover |
+| Region failure | Block an entire region | Multi-region failover, DNS routing |
+| Config error | Push bad config to subset | Rollback mechanisms, canary detection |
+
+Netflix's classic open-source tools: Chaos Monkey (instance kill), Chaos Gorilla (AZ kill), Latency Monkey (network latency), Chaos Kong (region kill).
+
+## Blast radius — the operational discipline
+
+An experiment that takes down 100% of production is not chaos engineering; it's an outage. Rules:
+
+- **Start small.** First run: 1 instance. Succeed? Next run: 1% of traffic. Then 10%. Then one AZ. Progressive, like canary rollouts.
+- **Automatic abort.** Monitor steady state; if it degrades, stop the experiment automatically.
+- **Minimize user impact.** Shadow traffic where possible. Mirror production, run chaos against the mirror.
+- **Communicate.** Everyone knows an experiment is running. Dashboard, Slack post, maintenance window label.
+- **Opt-in traffic.** Internal canary users first. Expand only after confidence.
+
+## Chaos vs other testing
+
+- **Unit tests**: does the function do the right thing with valid inputs?
+- **Integration tests**: do the services talk to each other correctly in the happy path?
+- **Load tests**: can the system handle 2× normal traffic?
+- **Chaos tests**: what happens when the system is partially broken?
+
+Chaos is the only one that tests the *distributed* failure modes. Unit tests can't simulate a partition; load tests assume the system is healthy; integration tests don't cover "what if the DB is slow."
+
+## Common anti-patterns
+
+- **Chaos as ad-hoc panic.** One game day a year. Doesn't build muscle memory.
+- **Chaos only in staging.** Staging != prod. Real dependencies break differently.
+- **No measurement.** "We killed a pod. It recovered. Done." Did anything else happen? Were users affected?
+- **No abort condition.** Experiments must self-terminate on degradation.
+- **Chaos as blame.** "You failed chaos week." Wrong tone; chaos is a tool for finding issues, not for assigning fault.
+
+## When to adopt
+
+- Your production is complex enough that unit + integration + load tests miss real failure modes.
+- You have the observability to measure what broke.
+- You have the operational maturity to run safely (automated abort, blast-radius discipline).
+- You've already fixed the obvious problems. Chaos engineering surfaces subtle issues; starting with no basic resilience is like doing QA on a feature you haven't built.
+
+When not:
+- Small team, early product. Just add retries and circuit breakers first.
+- No blast-radius controls. A chaos experiment without a safety net is just an outage.
+
+<ProsCons
+  pros={[
+    "Surfaces real distributed-failure bugs that no other testing catches.",
+    "Builds operational confidence — the team has seen the failure and seen it recover.",
+    "Forces documentation of recovery procedures that would otherwise live in someone's head.",
+    "Creates a culture of expecting and planning for failure, not denying it.",
+  ]}
+  cons={[
+    "Operational maturity required; running chaos without controls causes real outages.",
+    "Observability is a prerequisite — if you can't measure degradation, you can't abort.",
+    "Scheduling in production creates organizational friction — 'why would you break things?'",
+    "Risk of complacency: 'we ran chaos monkey, we're fine.' One tool doesn't cover all failure modes.",
+  ]}
+  realWorld="Netflix open-sourced Chaos Monkey in 2011; by 2016, the Simian Army (Chaos Gorilla, Chaos Kong, Latency Monkey, etc.) was running continuously across all production. Google's Disaster Recovery Testing (DiRT) is annual + week-long, injects real failures across global infrastructure, catches bugs that would otherwise surface in real emergencies. Gremlin and AWS Fault Injection Simulator are the commercial options for teams without Netflix-scale custom tooling."
+/>
+
+## Interview pitfalls
+
+- Treating chaos as 'kill random pods.' That's one experiment, not the practice.
+- No measurement plan. 'We'll see if things break' is not scientific.
+- No blast-radius limits. Interviewer wants to see you won't create real outages.
+- Over-selling it. Chaos engineering is one tool; it doesn't replace reviews, tests, or good design.

@@ -1,0 +1,114 @@
+---
+slug: probabilistic-counters
+title: Probabilistic Counters — HLL, Count-Min, Bloom
+level: LLD
+difficulty: Expert
+tags: [data-structures, approximation, memory]
+prerequisites: [caching-strategies]
+summary: Three sketches that trade a small bounded error for massive memory savings. The difference between "count distinct visitors" costing 50GB and 12KB.
+nextLevel:
+  - hot-key-mitigation
+  - cache-stampede
+---
+
+## When exact is too expensive
+
+- "Unique visitors today" across 100M events. Exact set = up to 100M strings. Memory: GBs. HyperLogLog does it in 12KB with 1% error.
+- "Top-K hot keys in the last hour." Exact = a hash map of every key seen. HeavyHitter / Count-Min Sketch does it in KB with bounded error.
+- "Has this URL been fetched before?" Exact = a hash set of every URL. Bloom filter does it in bits-per-element with a known false-positive rate.
+
+Three sketches. Each gives up exactness for a dramatic memory win. All three live in Redis as native data types. Know them.
+
+## HyperLogLog — count-distinct
+
+**Problem it solves**: `COUNT(DISTINCT x)` without storing the set.
+
+**Core idea**: for each item, hash it. Look at the position of the first 1-bit in the hash. If you've seen a hash with the first 1-bit at position `k`, you've probably seen `2^k` distinct items. Keep the max observed `k` per bucket; average across buckets; correct bias.
+
+**Numbers**:
+- Memory: ~12 KB (16,384 registers × 6 bits).
+- Error: ~0.81% at that size (standard error).
+- Cardinality supported: up to ~10⁹.
+- Can **merge** two sketches: union-cardinality in one op. Huge for distributed aggregation.
+
+**Redis**: `PFADD`, `PFCOUNT`, `PFMERGE`.
+
+```
+PFADD visitors:2026-12-08 "user:123"
+PFADD visitors:2026-12-08 "user:456"
+PFCOUNT visitors:2026-12-08              → ≈ 2
+PFMERGE visitors:dec visitors:2026-12-01 ... visitors:2026-12-31
+PFCOUNT visitors:dec                     → distinct for December
+```
+
+**When to use**: analytics ("DAU", "unique IPs seen"), capacity planning, dedup estimates. Not for billing.
+
+## Count-Min Sketch — approximate counts per key
+
+**Problem it solves**: "how many times has key K been seen" across billions of keys, when a hash map doesn't fit.
+
+**Core idea**: a 2D array of `d` rows × `w` cols. Each row has its own hash function. On insert, increment `table[i][hash_i(k)]` for each row. On query, return the **minimum** of the `d` values — min, because collisions can only *overestimate*, never underestimate.
+
+**Numbers**:
+- Error ε = e/w, with probability 1 − δ = 1 − e^(−d).
+- w = 2000, d = 5 → ε ≈ 0.14%, δ ≈ 0.7%. Memory: 2000 × 5 × 4 bytes = 40 KB. Scales to billions of distinct keys.
+
+**Only over-counts, never under-counts** — important for things like "trending topics" where missing a hot key is worse than mis-ordering two medium ones.
+
+**Composable with Top-K**: Count-Min as the counter + a min-heap of top candidates = classic heavy-hitters algorithm. Redis's `TOPK` (RedisBloom module) does this.
+
+## Bloom filter — approximate set membership
+
+**Problem it solves**: "have I seen this item?" when exact set membership is too expensive.
+
+**Core idea**: an array of `m` bits + `k` hash functions. On insert, set `bits[hash_i(x)]` to 1 for each `i`. On query, check if *all* `bits[hash_i(x)]` are 1. If any is 0 → definitely not seen. If all are 1 → probably seen (false positives possible).
+
+**Zero false negatives.** False positive rate `p = (1 − e^(−kn/m))^k` for `n` items, `m` bits, `k` hashes.
+
+**Numbers**:
+- 10 bits/item + 7 hashes → ~1% false positive rate.
+- 100M items → ~125 MB.
+- Compare to: a Java `HashSet<String>` of 100M 20-char strings → tens of GBs.
+
+**Variants**:
+- **Counting Bloom**: counters instead of bits; supports delete. 4× the memory.
+- **Scalable Bloom**: grows by chaining filters when capacity is reached.
+- **Cuckoo filter**: similar false-positive rate, supports delete, usually smaller. The modern replacement for counting Bloom.
+
+**Where Bloom filters live in production**:
+- Every LSM-tree engine (Cassandra, RocksDB, LevelDB) uses one per SSTable to skip reads for absent keys.
+- CDN cache lookups.
+- Spelling / URL blacklists.
+- Google Chrome's Safe Browsing list (compressed Bloom locally; exact check server-side on hit).
+
+## Choosing between them
+
+| You want | Use | Why |
+|---|---|---|
+| "How many distinct?" | HyperLogLog | Only answer-shape it fits |
+| "How many times each?" | Count-Min Sketch | Point queries over many keys |
+| "Have I seen this?" | Bloom / Cuckoo filter | Membership, not count |
+| "What are the top N?" | Count-Min + heap (HeavyHitter) | Composes two sketches |
+
+<ProsCons
+  pros={[
+    "Constant memory regardless of input size — HLL at ~12KB covers up to 10⁹ distinct items.",
+    "Mergeable sketches enable distributed aggregation without raw data shuffle.",
+    "Bloom filters give zero false negatives — ideal for 'skip this lookup if not present.'",
+    "All three have native Redis support — no new infra to run.",
+  ]}
+  cons={[
+    "Errors are structural, not bugs — have to design the application to tolerate them.",
+    "Bloom cannot delete (unless Counting Bloom or Cuckoo); forgets nothing until you rebuild.",
+    "Count-Min overestimates — unsuitable for 'how many, exactly?' billing scenarios.",
+    "Sizing requires upfront load estimates; a filter too small becomes useless (all 1s).",
+  ]}
+  realWorld="Reddit uses HLL for 'unique active users per subreddit' — tens of millions of subs × 24h × 7d of history fits in ~1GB total. Facebook uses Count-Min variants to find hot pages for ad targeting in real time. Google's BigTable and Cassandra use Bloom filters on every SSTable; a read hitting 10 SSTables usually only touches 1 disk because 9 Blooms said 'not here.'"
+/>
+
+## Interview pitfalls
+
+- Using Bloom when you need a count (false positives in membership aren't the same as approximate count).
+- Using HLL for 'how many times did X happen' — HLL can't tell you about individual keys at all.
+- Not budgeting the sizing. A Count-Min with w too small collides constantly; a Bloom with m too small answers 'yes' to everything.
+- Forgetting mergeability for distributed computation. The ability to sum sketches is often the real reason to pick one.

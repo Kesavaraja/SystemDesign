@@ -1,0 +1,190 @@
+---
+slug: real-time-delivery-patterns
+title: Real-Time Delivery — Push, Pull, Long-Poll, SSE, WebSocket, WebRTC
+level: SD
+difficulty: Intermediate
+tags: [networking, real-time, protocols]
+prerequisites: [sync-vs-async-communication]
+summary: Six ways to move messages between client and server. Each has a specific sweet spot defined by latency budget, server cost, and firewall tolerance. Interviewers test whether you know which to pick, not whether you can list them.
+nextLevel:
+  - websockets-at-scale
+  - fan-out-write-vs-read
+---
+
+## The six patterns
+
+| | Direction | Latency | Server cost | Firewall-friendly |
+|---|---|---|---|---|
+| **Short poll** | Client → Server | Poll interval | Request-heavy | ✅ |
+| **Long poll** | Server → Client (on event) | ~seconds | Connection-heavy | ✅ |
+| **SSE (Server-Sent Events)** | Server → Client (streaming) | ~ms | Connection-heavy | ✅ |
+| **WebSocket** | Bidirectional | ~ms | Connection-heavy | ⚠️ some proxies |
+| **WebRTC** | Peer-to-peer bidi | sub-10ms | Signaling only | ⚠️ NAT/firewall |
+| **gRPC streaming** | Bidirectional (HTTP/2) | ~ms | Connection-heavy | ⚠️ HTTP/2 required |
+
+## Short poll
+
+Client asks "anything new?" every N seconds.
+
+```
+Client → GET /messages?since=42 → Server
+         (immediately replies with 0 or more)
+       → wait N seconds
+       → GET again
+```
+
+- **Simple**: just HTTP.
+- **Costly**: most polls return nothing. 1000 clients polling every 5s = 200 req/sec of overhead per 1000.
+- **Latency**: average = poll interval / 2.
+
+**Fits**: low-urgency data (background notifications), status checks, legacy integrations. Minimum viable "real-time."
+
+## Long poll
+
+Client issues a request. Server **holds it open** until something happens (or timeout), then responds.
+
+```
+Client → GET /messages?since=42 → Server
+                                   │ (hold open until new message)
+                                   │
+                                   ▼ when message arrives OR 30s timeout
+       ← response with new message
+       → immediately re-request
+```
+
+- **Latency**: ~immediate (as soon as server has data).
+- **Compatible with everything**: just HTTP.
+- **Server state**: one open connection per client.
+
+**Fits**: real-time chat before WebSockets were widespread; still a fallback when WS is blocked.
+
+## Server-Sent Events (SSE)
+
+One-way streaming over HTTP. Server opens a text stream; sends events over time.
+
+```
+Client → GET /events → Server
+                        │
+                        ▼  streaming response:
+       ← event: message\ndata: {"id":1,"text":"hi"}\n\n
+       ← event: message\ndata: {"id":2,"text":"ho"}\n\n
+       ← ... (connection stays open)
+```
+
+- **Native browser API**: `new EventSource('/events')` — auto-reconnect, event IDs for resume.
+- **One-way only**: client → server requires a separate POST.
+- **Plain HTTP**: works through CORS, CDNs, proxies.
+
+**Fits**: dashboards, notification streams, live scores, log viewers. Any server → client flow where you don't need client → server over the same channel.
+
+## WebSocket
+
+Full-duplex over a single long-held TCP connection, upgraded from HTTP.
+
+```
+Client → HTTP: GET /ws (Upgrade: websocket) → Server
+       ← HTTP 101 Switching Protocols
+       ⇄ binary or text frames in both directions, as long as the connection lives
+```
+
+- **Bidirectional**: client can send any time.
+- **Low overhead per message**: ~2-10 byte frame header.
+- **Browser native**: `new WebSocket('wss://...')`.
+- **Firewall gotchas**: some corporate proxies strip the Upgrade header. Fallback = long-poll.
+
+See [WebSockets at scale](/topic/websockets-at-scale) for the deeper story.
+
+**Fits**: chat, collaborative editing, live gaming, trading UIs.
+
+## WebRTC
+
+Peer-to-peer. Clients negotiate via a signaling server, then talk directly without a server in the hot path.
+
+- **Latency**: sub-10ms (direct connection), vs 50-200ms through a server.
+- **Supports audio, video, data channels**.
+- **STUN/TURN** servers help traverse NAT; TURN relays when direct connection impossible.
+- **Setup cost**: signaling exchange + ICE candidate negotiation = a few seconds.
+
+**Fits**: video calling (Zoom, Google Meet, Discord voice), real-time gaming, screen sharing. Anything where client-to-client is viable.
+
+## gRPC streaming
+
+HTTP/2 multiplexed streams in four flavors:
+- **Unary**: one request, one response. Normal RPC.
+- **Server streaming**: one request, stream of responses.
+- **Client streaming**: stream of requests, one response.
+- **Bidirectional**: both.
+
+- **Typed, versioned**: protobuf schema.
+- **Backpressure**: credit-based flow control (HTTP/2 native).
+- **Deadlines**: propagate across hops.
+
+**Fits**: internal service-to-service communication where bidi matters. Not browser-native (need gRPC-Web proxy).
+
+## The decision tree
+
+```
+Need client → server in real-time?
+├─ No (dashboard, notifications only) → SSE
+├─ Yes (chat, editing, trading) → WebSocket
+│   └─ Browser blocked by proxy? → long-poll fallback
+└─ Peer-to-peer feasible (video, voice, game)? → WebRTC
+  
+Need internal service-to-service bidi? → gRPC streaming
+
+Low-urgency, tolerate multi-second latency, want simplicity? → Short poll
+```
+
+## Reality — most apps use multiple
+
+A production app often runs:
+- **SSE** for notifications and dashboards.
+- **WebSocket** for chat and collaborative features.
+- **WebRTC** for voice/video.
+- **gRPC streaming** internally.
+- **Short poll** as a dumb fallback or for low-value data.
+
+Picking one for everything means over-engineering for the easy cases or under-serving the hard ones.
+
+## The protocol tax
+
+Each protocol adds latency, server cost, and complexity differently:
+
+- **Polling** overhead: HTTP request + response per poll. Minimal server state.
+- **Long polling** overhead: one TCP connection + thread per client, idle most of the time.
+- **SSE/WebSocket** overhead: one TCP connection per client. Thousands of clients per server (with epoll / kqueue).
+- **WebRTC** overhead: STUN/TURN infrastructure, ICE negotiation, DTLS setup. High setup cost, low per-message cost.
+
+For a million concurrent users, protocol choice determines cost:
+- Polling: ~thousands of req/sec of overhead per server, per thousand users.
+- WebSocket: one connection per user, batched reads/writes via epoll — one server holds ~100k-500k connections.
+
+## Failure modes
+
+- **Connections die silently**: TCP keepalives are slow (hours by default). Application-level pings (every 30s) catch dead connections.
+- **Reconnect storms**: after a server restart, millions of clients reconnect simultaneously. Jitter the backoff client-side.
+- **Proxies strip WebSocket upgrade**: some corporate firewalls don't speak WebSocket. Fall back to SSE or long-poll.
+- **SSE stream buffering**: some proxies buffer responses and release them after seconds — breaks real-time. Disable buffering on your CDN/reverse proxy.
+
+<ProsCons
+  pros={[
+    "Six protocols, each with a specific sweet spot — real-time is a solved problem if you match correctly.",
+    "SSE for one-way, WebSocket for bi-di: covers 90% of browser real-time needs.",
+    "WebRTC enables true peer-to-peer at sub-10ms — unmatched for voice/video.",
+    "gRPC streaming gives typed, bidi, backpressure-aware internal RPC.",
+  ]}
+  cons={[
+    "Mis-picking leads to over-engineering (WebSocket for a status page) or under-serving (polling a trading UI).",
+    "Firewall and proxy compatibility varies — fallbacks required for enterprise clients.",
+    "Persistent connections = server-side resource cost; scaling patterns differ from stateless HTTP.",
+    "WebRTC NAT traversal is complex; TURN relay costs money when direct connection fails.",
+  ]}
+  realWorld="Slack uses WebSocket for the main chat connection, falls back to long-poll in blocked networks. GitHub's live update stream (notifications, PR activity) is SSE. Zoom and Google Meet use WebRTC with SFU (selective forwarding units) at scale. Discord voice is WebRTC + their own voice servers. Most crypto exchanges stream market data via WebSocket; their REST APIs serve order placement."
+/>
+
+## Interview pitfalls
+
+- 'Just use WebSocket for everything.' SSE is simpler for one-way streams; polling is simpler for low-urgency.
+- No fallback story. Enterprise networks block WebSocket; your design must survive.
+- Ignoring server-side cost. 1M WebSocket connections = engineering cost, not just a config change.
+- Treating WebRTC as 'another WebSocket.' The NAT/TURN story is a whole subsystem.

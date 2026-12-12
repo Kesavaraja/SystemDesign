@@ -1,0 +1,220 @@
+---
+slug: zero-downtime-migrations
+title: Zero-Downtime Database Migrations
+level: HLD
+difficulty: Intermediate
+tags: [databases, deployments, schema]
+prerequisites: [deployment-strategies]
+summary: Chirp's `users` table had crossed 300GB when Priya opened a PR to rename `handle` to `username`. The team laughed, then stopped laughing. At scale, a one-line ALTER becomes a two-week project. This page is the shape of that project.
+nextLevel:
+  - deployment-strategies
+  - change-data-capture
+---
+
+A Tuesday afternoon at Chirp, month 17. Priya opened a PR titled *rename handle → username (took us long enough)*. The diff was eighteen lines. Darius left one comment: *users table is 312 GB. have you thought about this?*
+
+Priya had not. She had thought about it when the table was 3 GB, and the mental model had never updated. She closed the PR, opened a document titled *username rename plan*, and wrote the first sentence: *This is going to take two weeks and three deploys.* It did.
+
+The reason a one-line SQL change becomes a two-week project is this: at scale, the schema change and the code change cannot ship in one release. The database and the application have to be able to work with *both* shapes at once for days, while every row gets copied and every reader gets updated. This page is the shape of that project.
+
+## Why it's hard
+
+Small team, small DB:
+```sql
+ALTER TABLE users RENAME COLUMN name TO full_name;
+```
+Done. Deploy the app in the same release. Minutes of planning.
+
+Production with 100 app instances, 500GB `users` table, and zero-downtime SLA:
+- `ALTER` locks the table for hours.
+- You can't update 100 app instances atomically — some briefly run old code expecting `name`, others new code expecting `full_name`.
+- A rollback must work too.
+
+A two-week project for what looks like one line of SQL.
+
+## The expand-contract pattern
+
+The universal shape:
+
+```
+Phase 1: EXPAND     — add the new; keep the old. Both work.
+Phase 2: MIGRATE    — backfill data from old to new.
+Phase 3: TRANSITION — switch readers to the new.
+Phase 4: CONTRACT   — remove the old once everything uses new.
+```
+
+Each phase is its own deploy. Code and schema must be compatible with the previous *and* next phase.
+
+## Worked example: renaming a column
+
+### Phase 1: expand
+
+Add `full_name` column. Leave `name`.
+
+```sql
+ALTER TABLE users ADD COLUMN full_name TEXT;
+```
+
+Deploy application code that:
+- Writes to BOTH `name` and `full_name` (dual write).
+- Reads from `name`.
+
+The app works as before. New schema is in place.
+
+### Phase 2: backfill
+
+Script to copy existing `name` → `full_name`:
+
+```sql
+UPDATE users SET full_name = name WHERE full_name IS NULL;
+```
+
+Run in batches to avoid locking:
+```sql
+UPDATE users SET full_name = name 
+WHERE id BETWEEN ? AND ? AND full_name IS NULL;
+```
+
+Monitor. Verify all rows have `full_name`.
+
+### Phase 3: transition
+
+Deploy application code that:
+- Writes to BOTH columns.
+- Reads from `full_name`.
+
+Reads now use the new column; writes still go to both (safe in case of rollback).
+
+### Phase 4: contract
+
+Verify no code reads or writes `name`. Then:
+
+```sql
+ALTER TABLE users DROP COLUMN name;
+```
+
+Deploy application code that only writes `full_name`.
+
+Done. Four deploys, two weeks, zero downtime.
+
+## Why both writes during transition?
+
+Suppose you're between phase 2 and phase 3. Half the app instances have new code (read `full_name`), half have old (read `name`). If new code only writes `full_name`, a write might not show up when read by old code. Data appears to vanish during the rolling deploy.
+
+Dual-writing solves this. Both columns stay in sync throughout the rollout, so any mix of old+new code sees consistent data.
+
+## Index changes
+
+Adding an index on a 500M-row table in Postgres:
+- Normal: locks the table for minutes/hours.
+- `CREATE INDEX CONCURRENTLY`: non-blocking, takes longer, but zero downtime.
+
+Always use `CONCURRENTLY` on large production tables. Trade off wall-clock time for availability.
+
+Dropping an index is fast (metadata only) but affects query plans. Verify no query regresses first.
+
+## NOT NULL additions
+
+Adding `NOT NULL` to an existing column:
+- In Postgres < 11: full table rewrite. Minutes/hours of locking.
+- In Postgres ≥ 12: `ALTER TABLE ADD CONSTRAINT ... NOT VALID` then `VALIDATE CONSTRAINT`. Minimal locking.
+
+For new columns:
+```sql
+ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active';
+```
+Postgres 11+ makes this instant (metadata only). Earlier versions rewrite the table.
+
+Know your DB version.
+
+## Foreign keys
+
+Adding a FK with existing data:
+```sql
+ALTER TABLE orders 
+  ADD CONSTRAINT fk_user 
+  FOREIGN KEY (user_id) REFERENCES users(id) 
+  NOT VALID;
+
+ALTER TABLE orders VALIDATE CONSTRAINT fk_user;
+```
+
+`NOT VALID` means: enforce for new rows, don't check existing. `VALIDATE CONSTRAINT` checks existing without a long lock.
+
+Without this, you lock both tables until the full check completes.
+
+## Splitting one table into two
+
+Harder. Extracting `address` fields from `users` into a new `addresses` table:
+
+- **Phase 1 (expand)**: create `addresses`. App writes to both `users.address_*` and `addresses` (dual write). Reads from `users`.
+- **Phase 2 (backfill)**: copy historical `users.address_*` into `addresses`.
+- **Phase 3 (transition)**: reads switch to `addresses`. Writes still dual.
+- **Phase 4 (contract)**: drop `users.address_*`.
+
+Same pattern, more code.
+
+## Renaming a table
+
+Even worse. The pattern:
+- Create new table.
+- Add triggers / CDC on old table to replicate writes to new.
+- Backfill.
+- Switch reads.
+- Update writes to go to new directly.
+- Drop old.
+
+At true scale, this takes months. Shopify, GitHub, and others have written about multi-month table migration projects.
+
+## The irreversibility problem
+
+Once you `DROP COLUMN`, the old data is gone. If something was still depending on it, you have an outage.
+
+Safety net:
+- Keep the contract phase on hold for days/weeks after phase 3.
+- Monitor: any read of the old column triggers an alert.
+- Only drop when traffic to the old column has been zero for N days.
+
+GitHub, Shopify, and others leave orphan columns in place for weeks past the "contract" deploy to be safe.
+
+## Tool support
+
+- **gh-ost** (GitHub): online schema migration for MySQL. Copies the table in the background, applies changes, cuts over.
+- **pt-online-schema-change** (Percona): similar for MySQL, trigger-based.
+- **pg_repack**: Postgres equivalent for table rewrites without locks.
+- **Lhm** (Soundcloud): Rails/MySQL online migration.
+- **Vitess**: built-in online DDL for its MySQL sharding layer.
+
+These tools automate the expand-contract shape for specific DB engines. At scale they're essential — manual phase-by-phase is error-prone.
+
+## Rollback is part of the plan
+
+Every phase must have a rollback. Deploy phase 3, discover a bug, must deploy phase 2 again. For this to work:
+- Dual-writing in phases 1 and 3.
+- The old column/table stays until phase 4.
+- No destructive migrations before confidence is high.
+
+A migration you can't roll back is one you shouldn't ship.
+
+<ProsCons
+  pros={[
+    "Allows schema evolution without downtime at any scale.",
+    "Rollback-safe at every phase if dual-writing is maintained.",
+    "Pattern is universal — same shape for columns, tables, indexes, data model changes.",
+    "Tools (gh-ost, pt-online-schema-change) automate the mechanics for common DBs.",
+  ]}
+  cons={[
+    "Multi-phase migrations take weeks; one-line SQL turns into project management.",
+    "Dual-writing doubles write cost and increases bug surface (keep two code paths in sync).",
+    "Easy to skip phases under schedule pressure; data loss or outage follows.",
+    "DB-specific details (which ALTER locks, which doesn't) require deep knowledge of your engine.",
+  ]}
+  realWorld="GitHub's gh-ost (2016) was open-sourced after years of internal use migrating MySQL schemas on tables with billions of rows. Shopify has blogged extensively about multi-month table-split projects. Stripe's engineering has public writeups on migrating payment data between schemas without downtime. Vitess (YouTube's MySQL sharding layer) has online DDL built in. At the service level, the backwards-compatibility requirement maps to [deployment strategies](/topic/deployment-strategies) — canary and rolling deploys assume schema is backwards-compatible across versions."
+/>
+
+## Interview pitfalls
+
+- 'Just ALTER TABLE.' Works at small scale; locks production for hours at real scale.
+- Skipping dual-writing. Mix of old+new code reads inconsistent data during the rollout.
+- No rollback plan. Phase 4 drops data; if you need to revert, you can't.
+- Treating schema migration as separate from application deploy. They're coupled; both must be planned together.

@@ -1,0 +1,181 @@
+---
+slug: api-gateway
+title: API Gateway
+level: HLD
+difficulty: Intermediate
+tags: [networking, microservices, edge]
+prerequisites: [load-balancing, service-discovery]
+summary: The single entry point for external traffic. Handles auth, rate limiting, routing, transformation, observability. The place where you centralize what shouldn't live in every service — and the place that becomes a bottleneck if you put too much there.
+nextLevel:
+  - service-mesh
+  - rate-limiter-token-bucket
+---
+
+## The role
+
+Clients call one address. The gateway:
+- Terminates TLS.
+- Authenticates (JWT validation, OAuth introspection, API-key lookup).
+- Rate-limits per client or per key.
+- Routes to the right upstream service.
+- Transforms (REST → gRPC, protocol translation, header manipulation).
+- Logs, traces, emits metrics.
+- Returns errors uniformly.
+
+```
+                 ┌─────────────────────────┐
+Internet ───────►│      API Gateway        │
+                 │  (auth, rate-limit,     │
+                 │   route, log, trace)    │
+                 └────────┬────────────────┘
+                          │
+            ┌─────────────┼─────────────┐
+            ▼             ▼             ▼
+       user-svc      order-svc      inventory-svc
+```
+
+Without a gateway, every service reimplements auth, rate limiting, request logging. With one, you implement each once.
+
+## Gateway vs load balancer vs service mesh
+
+| | Load balancer | API gateway | Service mesh |
+|---|---|---|---|
+| Primary job | Distribute traffic | Policy enforcement at edge | Policy enforcement between services |
+| L4 / L7 | Both (L4 fast; L7 richer) | L7 | L7 |
+| Where it lives | At the edge or between tiers | At the edge | Sidecar next to every service |
+| Auth | No | Yes | Usually mTLS cert-based |
+| Rate limit | Basic | Rich | Per-service |
+
+A system can have all three: load balancer in front → API gateway terminates & authenticates → service mesh handles inter-service traffic.
+
+## What belongs in the gateway
+
+**Yes:**
+- TLS termination.
+- Client authentication (JWT verify, OAuth introspection).
+- Global rate limits (per API key, per client IP).
+- Request/response logging for the edge.
+- Routing based on URL, headers, host.
+- CORS handling.
+- Simple header manipulation.
+- Compression (gzip / brotli).
+- Protocol translation (REST → gRPC).
+
+**No:**
+- Business logic. Never.
+- Request validation beyond auth (service owns its contract).
+- Complex transformations (becomes a pseudo-service).
+- Database access.
+- Response composition that joins data from multiple services (see "aggregation layer" below).
+
+Gateways that grow business logic become monoliths with worse ergonomics than the services they supposedly simplify.
+
+## BFF — Backend For Frontend
+
+A variant: instead of one generic gateway, each frontend (web, iOS, Android, smart TV) has its own gateway tailored to its needs.
+
+```
+Web app  ───► web BFF  ──┐
+iOS app  ───► iOS BFF  ──┼──► microservices
+TV app   ───► TV  BFF  ──┘
+```
+
+- iOS BFF returns iOS-friendly payloads (fewer fields, optimized for mobile).
+- Web BFF returns richer payloads with embedded references.
+- Each BFF owned by the client team.
+
+BFF solves a real problem (one API can't serve all clients well) by accepting more gateways. Common at Netflix, Soundcloud.
+
+## Aggregation / composition
+
+Frontend calls `/checkout` which needs cart + user + inventory + shipping. Three options:
+
+1. **Client makes 4 calls**. Chatty; mobile hates it; network latency compounds.
+2. **Dedicated BFF composes**. One call from client; BFF does 4 upstream calls. Common pattern.
+3. **GraphQL gateway**. Client specifies the fields it wants; gateway resolves. Powerful; more complex.
+
+Option 2 is pragmatic for most. Option 3 (GraphQL) is attractive when field selection matters and the team is comfortable with the mental model.
+
+## Rate limiting at the gateway
+
+See [rate limiter with token bucket](/topic/rate-limiter-token-bucket). At the gateway:
+
+- Per-API-key limits.
+- Per-user limits (JWT subject).
+- Per-IP limits (anti-abuse).
+- Per-route limits (expensive routes capped tighter).
+- Burst vs sustained rates.
+
+Centralized at the gateway: one view of the client. Distributed across upstreams: each upstream limits independently. Centralized is the usual choice.
+
+## Authentication
+
+- **API keys**: simple, long-lived. Rotate rarely. Good for service-to-service.
+- **JWT**: signed tokens, short-lived, stateless. Verify signature; no DB lookup per request.
+- **OAuth / OIDC**: full identity flow. Introspect on each request if validation can't be local.
+- **mTLS**: client certificate verification. For trusted service-to-service.
+
+Gateway validates and injects verified identity as headers (`X-User-Id`, `X-Scopes`) to upstreams, which trust them (upstream-only network, no external access).
+
+## Observability
+
+- **Access log** per request: method, path, status, duration, upstream, auth identity.
+- **Metrics**: QPS per route, error rate per route, p99 latency.
+- **Distributed tracing**: inject trace headers; see [distributed tracing](/topic/distributed-tracing).
+
+The gateway is the first chokepoint for debugging — "which service is slow?" → gateway metrics tell you.
+
+## The failure mode: the gateway is the choke point
+
+Every request flows through the gateway. If it's slow, everything's slow. If it's down, everything's down.
+
+Mitigations:
+- **Multi-AZ, multi-instance** deployment.
+- **Health-checked by the upstream LB**.
+- **Autoscaling** on CPU / connections.
+- **Rollback on canary failure** — new gateway builds are higher-risk than any upstream.
+- **Circuit break** on upstream failures so one broken service doesn't exhaust gateway resources.
+
+Treat the gateway as critical infra, not just another service.
+
+## Common options
+
+- **Kong**: open-source, plugin-rich. Enterprise variant.
+- **AWS API Gateway**: managed, REST and WebSocket. Expensive at scale.
+- **Envoy**: the underlying proxy for many gateways (and Istio's service mesh). Highly configurable, config-driven.
+- **NGINX Plus / OpenResty**: battle-tested; Lua scripting for complex logic.
+- **Traefik**: cloud-native, auto-discovery of Docker/K8s services.
+- **Tyk, KrakenD, Ambassador**: opinionated layers on top of Envoy/NGINX.
+- **Apigee, Mulesoft**: enterprise API management (dashboards, SLA, developer portals).
+
+At high scale, teams often use Envoy directly plus their own control plane. At small scale, the managed services (AWS API Gateway) win on operational simplicity.
+
+## Internal vs external gateways
+
+- **External**: facing the public internet. TLS, DDoS protection, strict auth.
+- **Internal**: behind the DMZ, between trusted clients and internal services. Simpler. Often one logical "gateway" per internal API domain.
+
+Many orgs have both: an external gateway for public API, internal gateways per-team for backend services.
+
+<ProsCons
+  pros={[
+    "Centralizes cross-cutting concerns — auth, rate limiting, logging — so services don't reimplement them.",
+    "Gives one URL to clients, hiding the microservice topology.",
+    "Enables protocol translation (REST → gRPC) and composition patterns (BFF).",
+    "Observability choke point — single place to see all external traffic.",
+  ]}
+  cons={[
+    "Single point of failure if not deployed carefully.",
+    "Can grow into a pseudo-monolith if business logic creeps in.",
+    "Adds a hop (small latency cost) to every request.",
+    "Config complexity grows with routes, policies, and upstream counts.",
+  ]}
+  realWorld="Netflix's Zuul gateway (now Spring Cloud Gateway) was the original pattern-setter — one entry point for all device types. AWS API Gateway + Lambda is the serverless canonical stack. Envoy has become the de facto open-source data plane; Istio, Ambassador, and most modern gateways build on it. Kong is the most popular standalone API gateway in production (K8s-friendly, plugin ecosystem). GitHub's API traffic flows through a custom edge gateway stack. The BFF pattern was coined by SoundCloud and popularized by Netflix."
+/>
+
+## Interview pitfalls
+
+- Treating the gateway as a routing layer only. Auth, rate limit, observability are the real value.
+- Putting business logic in the gateway. Becomes a bottleneck; becomes a service that owns nothing cleanly.
+- Ignoring the single-point-of-failure risk. Multi-AZ, autoscaling, canary rollouts are non-negotiable.
+- Confusing with service mesh. Gateway = edge; mesh = between services.

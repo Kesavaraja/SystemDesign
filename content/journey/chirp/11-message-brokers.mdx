@@ -1,0 +1,139 @@
+---
+slug: message-brokers
+journey: chirp
+part: 11
+title: How Kafka + outbox + idempotent consumers untangled Chirp's data pipeline
+chirpMoment: Year 3. The analytics team wants six different downstream systems to react to each post — search indexer, recommendations model, abuse scanner, ad targeting, metrics, mobile-push pipeline. The post-write path has grown to 180ms as HTTP calls to each.
+topic: event-driven-architecture
+topics: [event-driven-architecture, message-broker-comparison, outbox-pattern, idempotent-consumer]
+checkQuestion: Without the outbox pattern, what specific race condition can leave the database and the Kafka topic permanently out of sync?
+---
+
+Darius noticed it first on a Friday, which was annoying because he had been planning to leave early.
+
+"Our write path is 180 milliseconds," he said, in the middle of a regular standup, because the standup had just run through the weekly service latency report and nobody else had reacted to the number.
+
+"It was 22 last quarter."
+
+"It was 22 last quarter."
+
+Maya went back to her desk after standup and pulled the trace. A post, from the client's POST hitting the API, to the response coming back. 180 milliseconds. The post-write itself — the actual Postgres transaction — was 14 milliseconds. The remaining 166 was a tour of the org chart.
+
+Post something → the API server synchronously called search-indexer. 28ms. Then recommendations. 34ms. Then abuse-scanner. 19ms. Then ad-targeting. 22ms. Then metrics. 11ms. Then mobile-push. 52ms. Then responded to the user.
+
+Six HTTP calls, in series, each owned by a different team, each with its own latency and failure mode. Any one of them being slow made posting slow. Any one of them being down made posting fail — because engineers had added retries, and retries had latency budgets of their own.
+
+She walked into Narwhal where Priya was already drawing a bus on the whiteboard.
+
+"Event bus," Priya said.
+
+"Event bus."
+
+"I was waiting for you to notice."
+
+"How long have you known?"
+
+"A quarter."
+
+## Which broker, which took two weeks
+
+Priya wrote the candidates on the whiteboard: Kafka, RabbitMQ, SQS, Pulsar, NATS. Sana, who had opinions, sat in on the discussion with a thermos. Jordan, who had become the person people pulled into any argument about data, brought his laptop and a spreadsheet.
+
+"Criteria." Priya was writing in capitals because she wanted everyone to agree. "Ordering per partition — analytics replay depends on it. High-throughput fan-out — six consumers today, probably fifteen in two years. Durable retention — new consumers should be able to replay old events after schema changes. Operational maturity — managed if possible, strong tooling."
+
+They argued for a week.
+
+SQS had great operational maturity but its replay story was *keep the old queue around* which wasn't really replay. RabbitMQ had excellent per-consumer ordering but its fan-out at the throughput they wanted was going to require careful operator work that Sana was not excited about. NATS was fast and simple and, Jordan said, *felt like something you'd regret at scale.* Pulsar was architecturally beautiful and had a tiny community in the cloud environment Chirp ran in.
+
+Kafka won, primarily on retention and replay. The operational maturity came via MSK, the managed Kafka on AWS. See [message broker comparison](/topic/message-broker-comparison). Priya wrote *KAFKA* in large letters, circled it, and said *no more meetings about this* before the meeting had ended.
+
+## The dual-write problem, which was the real problem
+
+They thought they were done. They were not done.
+
+Darius had drawn the naive implementation on his laptop. API writes the post to Postgres. Then API publishes the event to Kafka. Two separate systems, two separate commits, no joint transaction.
+
+Jordan looked at the diagram for about thirty seconds and said, flatly, "That's broken."
+
+"Why."
+
+"Because the two commits can disagree. Postgres succeeds, Kafka fails — post exists but search never hears about it, stale forever. Postgres fails, Kafka succeeds — downstream systems act on a post that got rolled back, and now data integrity is blown. There's no transaction that spans them. There can't be."
+
+Darius was quiet for a beat. "Right."
+
+"This is the dual-write problem. There's one honest fix."
+
+He pulled up the [outbox pattern](/topic/outbox-pattern) on his laptop. Everyone stared at it.
+
+The post-write transaction inserted into the `posts` table *and* into an `outbox` table in the same Postgres transaction. Atomic. If the transaction committed, both rows existed. If it rolled back, neither did.
+
+A separate relay process — Debezium, reading Postgres logical decoding — watched the outbox table and published each row to Kafka. After successful Kafka publish, it marked the outbox row sent. If the relay died, it resumed from where it left off; events couldn't be lost. If a Kafka publish failed, the relay retried. Events couldn't be skipped.
+
+Post in the database ⇔ event eventually in Kafka. Never one without the other.
+
+"How is Debezium different from just reading the outbox table on a timer?" Darius asked.
+
+"Debezium uses the Postgres WAL," Jordan said. "Lower latency, doesn't flood the DB with polling, and gives you exactly-once semantics at the relay layer. It's what the pattern was designed to pair with."
+
+"Okay."
+
+They built it over the following three weeks. Priya reviewed the migration PR line by line.
+
+## The consumers, which got processed twice
+
+The first time Darius saw a duplicated event, it was in the search indexer, three days after launch. He was reading the consumer logs and saw a line that said *indexed post 48192837* and then, seventeen seconds later, another line that said *indexed post 48192837.*
+
+The post, in the Elasticsearch document, now had two of itself. Different document IDs. Same content.
+
+"Why." Darius had come to Priya's desk.
+
+"At-least-once delivery," she said. "Kafka doesn't promise exactly-once by default. Consumer restarts, rebalances, network partitions — all cause the same event to arrive more than once. You have to design the consumer to be idempotent."
+
+"How."
+
+"[Idempotent consumer](/topic/idempotent-consumer). Every event carries a unique `event_id`. The consumer has a processed-events table keyed by that ID. Processing wraps: 'insert event_id into processed; if duplicate key, skip. The actual side effect — updating the search document, enqueuing the ad event — happens inside that same transaction. If the ID is new, the insert succeeds and the side effect commits atomically. If the ID is a duplicate, the insert fails and nothing happens."
+
+"At-least-once becomes effectively-once."
+
+"Effectively-once. From the consumer's perspective."
+
+Every consumer got refactored. The search indexer first. Then recommendations. Then ad-targeting, which Sana cared about most because duplicate ad-targeting events meant duplicate billing events, which meant a very different kind of incident from a duplicate search index entry.
+
+## The retention incident, which almost happened
+
+Two months after the launch, Jordan noticed something in the Kafka cluster metrics that didn't look right.
+
+The `posts` topic's retention was configured at 7 days. Standard default. He had never questioned it. But the recommendations team was now talking about retraining their model on the last 90 days of posts, and a new ML consumer that Jordan was prototyping needed to replay the last 60 days.
+
+"We can't replay," he said in a meeting. "Retention's seven days."
+
+"Can we change it?"
+
+"We can change it going forward. But everything older than seven days is gone from Kafka. Still in Postgres. But we'd need a batch bridge, which was the thing we were trying to not need anymore."
+
+Priya was quiet for a long second.
+
+"How bad would it have been if we'd needed it and couldn't do it?"
+
+"Weeks of work, probably. Build the bridge, run it, debug it."
+
+She extended retention to 90 days that afternoon and allocated the storage without a budget conversation. Jordan wrote a document called *retention is a feature* and stuck it in the Kafka runbook, right above the bullet that read *when in doubt, lengthen.*
+
+The ML model got its 60 days of replay with a consumer-group reset and a weekend's worth of catch-up. No batch bridge. No data engineering project. One command.
+
+## What it felt like, six weeks in
+
+The post-write path was 22 milliseconds again. The response came back to the user before any of the six downstream consumers had started processing. Search-indexer went down for an hour on a Tuesday and nobody outside the search team noticed — events queued in Kafka, processed in a surge when the service came back, timeline unaffected. Adding the seventh consumer, abuse-scoring v2, was literally *subscribe to the topic.* No changes to the write path.
+
+Maya looked at her Post-it. *If this fails, what fails with it?* The answer was, now, almost always *nothing.* Every downstream had been pushed off the critical path. The six services could all die at the same time and the user would still be able to post. The user wouldn't *get* a push notification or appear in search, but they could post, and the posts would process when the downstreams recovered.
+
+That was the point.
+
+## The topics that fixed this
+
+- **[Event-driven architecture](/topic/event-driven-architecture)** — the core shape, the vocabulary, and the honest tradeoffs.
+- **[Message broker comparison](/topic/message-broker-comparison)** — Kafka vs SQS vs RabbitMQ vs Pulsar vs NATS, and how to pick.
+- **[Outbox pattern](/topic/outbox-pattern)** — the dual-write problem and its one honest fix.
+- **[Idempotent consumer](/topic/idempotent-consumer)** — making at-least-once delivery safe, every time.
+
+**What's next**: Series B closed. Maya sat in her kitchen on a Saturday, laptop open, trying to write a document for herself about what she'd do differently if she started again tomorrow.

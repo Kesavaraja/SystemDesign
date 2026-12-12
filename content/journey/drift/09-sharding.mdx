@@ -1,0 +1,125 @@
+---
+slug: sharding
+journey: drift
+part: 9
+title: How sharding by city unlocked Drift's second country
+chirpMoment: Year 2. Drift is live in Mumbai, Bangalore, Delhi, Pune, and Hyderabad. The `rides` table is 1.2TB. The `drivers` table is hot on every write. Every new city makes the central Postgres primary slower for everyone.
+topic: sharding-strategies
+topics: [sharding-strategies, zero-downtime-migrations]
+---
+
+The vacuum, on Tuesday at 2 AM, had been running for seven hours. Priya watched the progress query and chewed on the inside of her cheek.
+
+```sql
+SELECT pid, now() - query_start AS runtime, state
+FROM pg_stat_activity
+WHERE query LIKE 'autovacuum%rides%';
+```
+
+`runtime: 07:14:22`. The `rides` table was 1.2 terabytes now. Autovacuum was a full-night operation. It ran past the start of the Mumbai morning rush and stepped on actual production queries. Latency on `GET /rides/history` had crept from 40ms to 380ms over two weeks.
+
+She messaged Arjun at 2:07 AM.
+
+> **priya**: we need to shard. i can't keep scaling this vertically.
+>
+> **arjun**: tomorrow?
+>
+> **priya**: this quarter.
+
+Arjun read the message in the morning, standing at the espresso machine in the new office they had taken over in Koramangala. He liked the office. It had a glass-walled room they called the War Room, which he thought was pretentious, but Meera had wanted it and she'd been right. He typed back *whiteboard at 11.*
+
+He already knew what the answer was going to be. He had been avoiding it for three months. The rides table was 1.2 TB. The drivers table was seven million rows that got updated on every heartbeat. A single Postgres primary, even on the largest instance AWS would rent you, had a ceiling, and Drift was now bumping into it.
+
+The question wasn't *do we shard.* The question was *by what.*
+
+---
+
+**The whiteboard.** Priya drew three columns.
+
+**Hash by ride_id.** An even spread. A ride on `shard_1 = hash(ride_id) % N`. Simple. The problem showed up on the second row Priya wrote: "rider wants ride history — query hits every shard." Every user-facing *my rides* page would scatter-gather across all N shards. Latency terrible. Cost terrible.
+
+**Range by date.** Keep last 30 days hot, older rides archived. The problem was that *all* the write load concentrated on the newest shard — today's ride data. Fine for analytics; terrible for OLTP.
+
+**Directory by city.** The data had a natural partition key the product had been ignoring for two years: **city**. A ride in Mumbai had nothing to do with a ride in Delhi. No shared drivers (almost), no shared riders (almost — out-of-town trips were rare), no cross-city queries at all except in the analytics pipeline.
+
+"City," Arjun said.
+
+"City," Priya agreed. "With a directory table so we can split a hot city later. Mumbai is already going to need two shards. Maybe three."
+
+She drew it.
+
+```
+Shard directory (small reference table):
+  mumbai-north → shard_1a
+  mumbai-south → shard_1b
+  bangalore    → shard_2
+  delhi        → shard_3
+  pune         → shard_4
+  hyderabad    → shard_5
+
+ride.pickup_city determines ride.shard at creation.
+All subsequent queries route to the same shard.
+```
+
+Analytics would read a denormalized warehouse (next part's problem), not these shards.
+
+"The sub-city split is the important part," Priya said, pointing at `mumbai-north` and `mumbai-south`. "Hash sharding you can't split without rebalancing everything. Directory sharding you can. We encode the split in the directory, update the routing code, backfill one half into the new shard. The rest of the system doesn't notice."
+
+See **[sharding strategies](/topic/sharding-strategies)** for the hash-versus-range-versus-directory comparison.
+
+---
+
+**The driver problem.** Arjun found it while they were drawing. He traced through it out loud.
+
+"Suresh lives in Bandra. He picks up at Mumbai airport. His *home* is in `mumbai-north`. But sometimes he does an airport run to Pune. That ride's pickup is Pune."
+
+"So the ride lives in Pune's shard."
+
+"And the driver lives in Mumbai's shard."
+
+"Right. Which means the join — *show me Suresh's earnings this month* — touches two shards."
+
+"Or more, in the long run. If he does Pune drops a few times a month, that's mostly one-and-a-half shards. Bounded."
+
+They decided it was acceptable. The driver's *home-city shard* held the authoritative driver record and most of their rides. Cross-city rides lived in the pickup shard, with a foreign-key reference back to the driver's home. *Show all my rides* was a two-shard query, scatter-gather, merged in the app layer. Not elegant. Bounded.
+
+"The lesson is that there's no perfect partition key," Priya said. "There are tolerable asymmetries."
+
+Arjun wrote it on the whiteboard. *Tolerable asymmetries.* He underlined it twice.
+
+---
+
+**The migration.** The migration was the real engineering. Not the shape of the shards — the move itself, without downtime. Drift had thirty thousand active riders in a given hour on a weekday. Even a five-minute window of read-errors would be a Twitter event.
+
+Priya proposed the **[zero-downtime migrations](/topic/zero-downtime-migrations)** protocol, which she had read about in a Shopify engineering post and had been itching to try. Ten weeks, five phases.
+
+**Phase 1 — dual-write** (two weeks). Every write now went to both the monolith DB and the correct new shard. Reads still came from the monolith. The team watched for write failures in the new shards and fixed each one.
+
+**Phase 2 — backfill per city** (five weeks). One city at a time, copy historical rows from the monolith to the correct shard. Row-count verification after each. Rhea wrote a reconciler that flagged any mismatch — missing rows, mismatched columns, differing totals. She found one hundred and fourteen discrepancies, each one its own investigation. Most were legitimate: data corruption from an early production bug that had never been cleaned up. They cleaned it up now.
+
+**Phase 3 — dual-read with verification** (two weeks). Reads now came from both the monolith and the new shard. Every mismatch was logged and compared. By the end of the two weeks, mismatches were a trickle.
+
+**Phase 4 — read cutover per city** (one week). Switch reads to the new shard, one city at a time, starting with the smallest (Pune). Still dual-write for safety. If any shard went bad they could fall back.
+
+**Phase 5 — stop writing to the monolith.** Drain. Keep the monolith read-only for one month in case someone needed a historical lookup. Then archive to S3 Glacier.
+
+Ten weeks. One missed stand-up during the backfill phase when Priya had the flu. Zero user-visible incidents.
+
+The team spent as much time on verification tooling — reconcilers, dashboards, mismatch pagers — as on the actual migration code. Priya kept repeating her rule to Rhea, who kept wanting to skip the tooling and get to the fun part. *The tooling is the fun part. The migration is the boring part.*
+
+---
+
+**What unlocked.** After the shard, every new city was a configuration change. The deployment pipeline took a `city_id` and spun up the shard. The routing code had a single entry in the directory table to add. The product team now proposed cities without engineering review.
+
+Mumbai-south got its own shard four months later. Delhi split into Delhi-north and Delhi-south a month after that. Bangalore, Arjun's city, got its own replication topology because Priya was tired of commuting to debug it.
+
+The cities outside India came next. Singapore. Dubai. Jakarta. Istanbul. Each one was now cookie-cutter.
+
+Each one, Priya would learn by launch day of Dubai, had one problem no shard could solve.
+
+## The topics that fixed this
+
+- **[Sharding strategies](/topic/sharding-strategies)** — hash versus range versus directory, and the asymmetries each one tolerates.
+- **[Zero-downtime migrations](/topic/zero-downtime-migrations)** — the expand-and-contract pattern Drift followed for ten weeks without a user noticing.
+
+**What broke next**: Drift was now shipping features by five teams in parallel, and nobody could agree on what *healthy* meant. The on-call engineer at 3 AM did not know whether the number on the dashboard was fine or terrible.

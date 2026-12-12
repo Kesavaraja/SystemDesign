@@ -1,0 +1,39 @@
+---
+slug: protecting-the-next-cascade
+title: Protecting the next cascade
+scenario: Three weeks after the 1:47 AM outage, Chirp has six more services that could fail the same way.
+journeyRef: chirp:circuit-breakers
+level: L5
+duration: 45 min
+---
+
+## The setup
+
+You're joining Chirp at month 12, three weeks after the 1:47 AM notification outage. Maya hands you the retro doc. She's calm but tired. The Post-it on her monitor still reads *"If this fails, what fails with it?"*
+
+"The circuit breakers helped," she says. "The one between posts and notifications. But look at the service map."
+
+She pulls it up. There are six more inline dependencies on the hot path: post-service → feed-build, post-service → moderation, post-service → media-metadata, timeline-read → relationship-graph, timeline-read → ranking, feed-build → hashtag-trends. Every one of them is a notifications-shaped risk.
+
+"I don't want to write six more postmortems. Design the next layer of protection so that when any one of them starts failing slowly, the hot path keeps working."
+
+You have 45 minutes.
+
+## What a strong answer covers
+
+- **Classify the dependencies first.** Not all six are equal. Which are strictly required for the request to be correct? Which are enrichment that can be dropped on failure? Which are logging-style fire-and-forget? The design flows from this classification.
+- **Default to async for the non-critical dependencies.** Post-service should write the post, emit an event, return. Feed-build, moderation enrichment, trend updates — all downstream consumers of the event. The hot path has zero inline enrichment calls.
+- **Circuit breaker + bulkhead per remaining synchronous dependency.** Each one gets its own thread pool (or async semaphore), its own breaker state, its own timeout budget. One breaker tripping doesn't starve the others.
+- **Fallback strategy per call site.** For moderation: fail-closed (don't post) vs fail-open (post with soft-flag). For media-metadata: serve the post without preview. State these explicitly as product decisions, not hidden defaults.
+- **Observability.** Four golden signals per dependency: latency p50/p99, error rate, saturation (pool-in-use), rate. Tripped-breaker count is a first-class metric.
+- **Load shedding at the edge.** When the whole system is under duress, newer requests get served, older requests in the queue get dropped. Hedge against head-of-line blocking.
+
+## Probing questions
+
+- What happens on the first request after a breaker half-opens? How do you avoid thundering-herd recovery?
+- Feed-build is async now — what about the user who expects to see their own post in their own timeline immediately? (Hint: read-your-write cache.)
+- If moderation fails open and later rejects the post, what's the user-visible behavior?
+
+## One-line hint
+
+Start by drawing a line between "must succeed for correctness" and "nice to have for the full experience" — the whole design falls out of that line.

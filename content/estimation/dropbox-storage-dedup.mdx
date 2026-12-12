@@ -1,0 +1,24 @@
+---
+slug: dropbox-storage-dedup
+title: Dropbox — storage after deduplication
+prompt: Dropbox has ~700M users averaging 50 GB stored per user. Assume chunk-level deduplication (4 MB chunks, content-addressed by SHA-256) reduces physical storage by ~30% due to shared content across users. Estimate raw storage and deduplicated physical storage.
+expectedRange: 24-26 EB deduplicated
+category: storage
+hints:
+  - Raw = users × GB/user.
+  - Dedup factor of 30% means physical = raw × 0.7.
+---
+
+## Reference working
+
+- Raw: 700M × 50 GB = **35 × 10⁹ GB = 35 EB**
+- Deduplicated: 35 EB × 0.7 = **~24.5 EB physical**
+- Savings: ~10.5 EB (worth ~$1-2B in storage cost at cloud prices)
+
+## What strong answers add
+
+- Dedup is far higher than 30% for certain file classes: software installers, popular PDFs, movies. Lower for personal photos (nearly unique per user).
+- Add 3× replication for durability: physical × 3 = **~75 EB** of raw disk.
+- Erasure coding (10+4) brings replication overhead down from 3× to ~1.4×, saving 50% of disk — the major storage economics lever at this scale.
+- Hot vs cold tiering: 95% of chunks are never accessed after 30 days. Move to lower-cost storage (S3 Glacier Deep Archive at 1/10 the cost) — cuts the bill in half again.
+- Chunk-level dedup requires the content-addressing index, which at 35 EB / 4 MB = **~8 billion unique chunks**. The dedup index itself is a hundreds-of-GB B-tree sharded by hash prefix.

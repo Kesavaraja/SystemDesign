@@ -1,0 +1,202 @@
+---
+slug: backups-and-dr
+title: Backups and Disaster Recovery
+level: HLD
+difficulty: Intermediate
+tags: [reliability, recovery, compliance]
+prerequisites: [write-ahead-log]
+summary: RPO and RTO are the two numbers that drive everything else. If you don't know them, you don't have a backup strategy — you have backup files. The gap between "we have backups" and "we can recover" is where most teams discover they have a real problem.
+nextLevel:
+  - multi-region-active-active
+  - chaos-engineering
+---
+
+## The two numbers
+
+- **RPO (Recovery Point Objective)**: how much data can you lose? Measured in time. "Up to 5 minutes of data loss is acceptable."
+- **RTO (Recovery Time Objective)**: how long can you be down? "We must be back up within 2 hours."
+
+Every recovery strategy is defined by these. Short RPO/RTO = more expensive infrastructure. Long RPO/RTO = cheap but painful to use.
+
+| RPO | RTO | Strategy |
+|---|---|---|
+| 24 hours | 24 hours | Nightly backup to S3 |
+| 1 hour | 4 hours | Hourly snapshots + warm standby |
+| 5 minutes | 30 minutes | Continuous replication + pilot light |
+| 0 | under 1 minute | Multi-region active-active |
+
+Each row costs an order of magnitude more than the previous. Pick what the business actually needs.
+
+## Backup types
+
+### Full backups
+
+Copy everything, every time. Simplest. Restores from one file.
+
+- **Pros**: easy to reason about; standalone.
+- **Cons**: slow; expensive; for TB-scale DBs, infeasible daily.
+
+### Incremental
+
+First: full backup. Then: only changed data since last backup.
+
+- **Pros**: fast; small.
+- **Cons**: restoration needs full + every incremental in sequence; any corrupted increment breaks the chain.
+
+### Differential
+
+Full backup + all changes since last full (not since last differential).
+
+- **Pros**: restore from full + one differential; simpler chain than incremental.
+- **Cons**: differential grows daily until next full.
+
+Typical production pattern: weekly full + daily incremental, or daily full + hourly WAL (PITR below).
+
+### Point-in-time recovery (PITR)
+
+Combines base backup with a continuous stream of [write-ahead log](/topic/write-ahead-log) entries. Restore to any specific moment within the retention window.
+
+- **Pros**: near-zero RPO (lose only the last transaction committed before the WAL stream end).
+- **Cons**: operationally complex; storage for WAL archive.
+
+Postgres `pg_basebackup` + archive_command, MySQL binlogs, DynamoDB PITR — all variants.
+
+## Storage locations
+
+- **Same region, different AZ**: survives host/AZ failure. Doesn't survive region outage.
+- **Different region**: survives region failure. Cross-region data transfer cost.
+- **Different cloud**: survives provider outage. Operationally complex; expensive.
+- **Offline / cold storage** (Glacier, tape): survives ransomware that encrypts your online backups. Slow to restore.
+
+Serious strategy: multiple layers. Local snapshots for fast restore; cross-region replicas for region failure; cold offline for ransomware / compliance.
+
+## The 3-2-1 rule
+
+- **3** copies of data.
+- **2** different media types.
+- **1** off-site.
+
+Classic rule from the tape era; still true. "We have snapshots in AWS" = one copy on one medium at one location. If AWS has a bad day (or your account is compromised), you have nothing.
+
+## Testing recovery
+
+Untested backups don't exist.
+
+Common story: backups have been running for 3 years; production goes down; the team tries to restore; the backup format is incompatible with current DB version / snapshots are corrupted / nobody knows the restore procedure.
+
+Discipline:
+- **Quarterly restore test**: pick a backup, restore to a new environment, verify integrity.
+- **Game days**: simulate failure, run the actual DR runbook end-to-end.
+- **Restore-time measurement**: how long does a full restore actually take? Does it fit RTO?
+- **Playbook currency**: the runbook must match the current architecture. Audit annually.
+
+See [chaos engineering](/topic/chaos-engineering) for the broader practice.
+
+## Replication vs backups (different problems)
+
+- **Replication**: continuous copy to another node for availability. If the primary dies, promote a replica. Fast failover.
+- **Backups**: point-in-time snapshots for recovery from corruption, bugs, bad migrations.
+
+**They solve different problems.** Replication protects against hardware failure. Backups protect against logical failure (bad DELETE, bug deleting data, ransomware).
+
+A replica with the bad DELETE is corrupted too. Backups let you restore to before the DELETE.
+
+Both are required. Neither replaces the other.
+
+## DR patterns by cost
+
+### Backup & restore (cheapest, slowest)
+
+- Nightly snapshot to S3.
+- On disaster: provision new infrastructure, restore from backup, apply any post-backup changes manually or from WAL.
+- RTO: hours to days.
+- RPO: hours.
+
+### Pilot light
+
+- Minimal always-on infrastructure in a secondary region (DB replica, essential services).
+- Scaled to zero traffic.
+- On disaster: scale up compute, redirect DNS.
+- RTO: 30 min - 2 hours.
+- RPO: seconds to minutes.
+
+### Warm standby
+
+- Fully functional secondary region running at reduced capacity.
+- Takes some traffic (read-only, analytics) during normal ops.
+- On disaster: scale up to full capacity, promote DB, redirect DNS.
+- RTO: 5-30 min.
+- RPO: seconds.
+
+### Multi-region active-active
+
+- Both regions serving traffic continuously.
+- On disaster: traffic shifts; no "failover" event.
+- RTO: seconds.
+- RPO: 0 to seconds (depending on replication).
+
+See [multi-region active-active](/topic/multi-region-active-active) for the deeper story.
+
+Each tier adds cost proportional to how much duplicate infrastructure you run.
+
+## Common failure modes
+
+- **Ransomware**: attackers encrypt your snapshots too. Air-gapped / immutable backups are the only protection. S3 Object Lock, Glacier Vault Lock.
+- **Compromised credentials delete backups**: attacker or malicious insider deletes snapshot history. Separate account for backups. MFA-delete on S3 buckets.
+- **Compliance retention violations**: regulations require specific retention periods. HIPAA 6 years; PCI 1 year; SEC regulations years. Enforce lifecycle policies.
+- **Backups of corrupted data**: bad migration corrupted production for 2 hours; snapshots during that time are all corrupted. Keep longer-term snapshots for this reason.
+- **Schema evolution**: a 6-month-old backup from a prior schema version may not restore to current code. Document schema migration path.
+
+## Cross-region cost
+
+Transferring 1 TB cross-region in AWS = ~$20. Daily TB-scale backup to a different region = thousands/month. For PB-scale databases, cross-region strategy becomes a cost conversation, not just a technical one.
+
+Mitigations:
+- Compress and deduplicate before transfer.
+- Incremental cross-region (only deltas).
+- Snapshot in primary region; replicate snapshots instead of raw data.
+- Accept longer RTO for cold-storage backups (slower restore, lower cost).
+
+## The runbook
+
+A DR runbook exists or disaster recovery doesn't:
+
+```
+## Database primary failure in us-east-1
+
+1. On-call verifies: primary unreachable for 5+ minutes.
+2. Check replica lag: `SELECT NOW() - pg_last_xact_replay_timestamp();`
+3. If lag < 1 minute, promote us-east-1 replica. Skip to step 7.
+4. If lag > 1 minute or no replica, failover to us-west-2 standby:
+   a. Promote us-west-2 replica: `pg_ctl promote`.
+   b. Update DNS: `aws route53 change-resource-record-sets ...`
+   c. Verify writes succeed against new primary.
+5. Update pager: "DR failover complete, running in us-west-2."
+6. Post incident update to status page.
+7. Start root cause analysis.
+```
+
+Written. Tested. Current. Someone who's never done the procedure must be able to execute it.
+
+<ProsCons
+  pros={[
+    "RPO/RTO gives business-aligned target for backup investment.",
+    "Tiered strategy (local snapshots + cross-region replica + cold offline) covers the whole threat matrix.",
+    "PITR gives near-zero RPO for transaction-oriented DBs.",
+    "Cost scales with recovery speed — pay for what you actually need.",
+  ]}
+  cons={[
+    "Untested backups are theater. Quarterly restore tests are non-negotiable.",
+    "Cross-region transfer costs scale fast at TB+ scale.",
+    "Ransomware defeats online-only backups. Air-gapped/immutable layer required.",
+    "Runbooks go stale. If the DR procedure hasn't been exercised in a year, it probably doesn't work.",
+  ]}
+  realWorld="AWS RDS automated backups + PITR cover 95% of small-team needs. The 2017 S3 outage reminded everyone that regional dependencies matter. GitLab's 2017 incident (accidentally deleted production DB, 5 of 5 backup methods failed) is the textbook example of untested backups failing in crisis — publicly documented recovery is required reading. The Rackspace Hosted Exchange ransomware attack (2022) destroyed customer data because backups were on the same compromised infrastructure."
+/>
+
+## Interview pitfalls
+
+- Not stating RPO and RTO. Every backup discussion needs these numbers.
+- Treating replicas as backups. A replica with the bug has the bug too.
+- No restore testing. 'We have backups' isn't the same as 'we can recover.'
+- Ignoring ransomware. Immutable / air-gapped backups aren't paranoia; they're the baseline in 2026.

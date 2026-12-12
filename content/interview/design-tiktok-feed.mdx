@@ -1,0 +1,123 @@
+---
+slug: design-tiktok-feed
+title: Design TikTok's For You feed
+prompt: Design an infinite-scroll, personalized short-video feed. 1B DAU, each user watches 100 videos/day, feeds must be personalized within seconds of user signals (likes, skips, rewatches). The ranking is the product.
+summary: Not a feed — a recommender system that happens to look like a feed. Candidate generation, two-tower retrieval, ranking under 100ms, and the cold-start problem.
+references:
+  - fan-out-write-vs-read
+  - probabilistic-counters
+  - caching-strategies
+  - cdn-architecture
+rubric:
+  - Did not reach for fan-out. The feed is computed, not materialized.
+  - Named the ranking pipeline — candidate gen → light → heavy.
+  - Addressed real-time signal ingestion (watch, skip, like).
+  - Handled cold start for new users and new videos.
+  - Mentioned a feature store on the hot path.
+  - Discussed video serving and CDN economics.
+---
+
+## Numbers first
+
+- 1B DAU × 100 videos/day = **100B video renders/day** ≈ 1.2M/sec average, 5M/sec peak.
+- Each render needs ~1000 candidate videos ranked → **5B candidate scorings/sec** at peak.
+- Upload: ~100M videos/day. Not huge by write volume, but each video needs ML inference for content embeddings.
+
+The peak-rate math is why TikTok cannot be a materialized feed. Feeds here are **computed on request**, in ~100ms.
+
+## The ranking pipeline
+
+```
+User opens app
+     │
+     ▼
+┌──────────────────┐
+│ Candidate        │  ~500 candidates
+│ generation       │  (cheap, parallel retrieval)
+└────────┬─────────┘
+         ▼
+┌──────────────────┐
+│ Light ranker     │  ~100 candidates
+│ (shallow model,  │  (per-candidate ~1ms)
+│  20 features)    │
+└────────┬─────────┘
+         ▼
+┌──────────────────┐
+│ Heavy ranker     │  Top 20
+│ (DNN, 500+       │  (per-candidate ~5ms, parallelized)
+│  features)       │
+└────────┬─────────┘
+         ▼
+┌──────────────────┐
+│ Diversity /      │  Final feed
+│ business rules   │
+└──────────────────┘
+```
+
+Latency budget: **~100ms total**. Blow it and users scroll past.
+
+## Candidate generation
+
+Multiple retrieval sources run in parallel; results union into the candidate pool.
+
+- **Two-tower retrieval.** User tower → user embedding; video tower → video embedding. ANN search (FAISS, ScaNN) for nearest videos.
+- **Collaborative filtering** — "users like you watched these."
+- **Trending now** — top videos in last N minutes (from [probabilistic counters](/topic/probabilistic-counters)).
+- **New content exploration** — recent uploads sampled for exploration.
+- **Social graph** — videos liked by people you follow.
+
+Each returns ~100 candidates. Union + dedupe → ~500.
+
+## Ranking models
+
+- **Light ranker** is a shallow model (logistic regression, small tree). Features: user history aggregates, video age, creator popularity. Picks top 100 fast.
+- **Heavy ranker** is a deep model (DLRM-style). Features include dense embeddings (user, video, creator) + sparse features (categorical IDs with learned embeddings). Scores "will this user watch > 80% of this video?" Picks top 20.
+- **Final pass** enforces diversity (not all 20 from same creator), freshness mix, and business rules (ads slots, content safety).
+
+## Feature store
+
+The hot path. Features for the user and each candidate must be fetchable in < 10ms.
+
+- **Offline features**: precomputed daily or hourly (user long-term preferences, video popularity). Stored in Redis/RocksDB.
+- **Online features**: updated in real time (last 10 watched videos, last like, current session skip rate). Streaming aggregation from client events.
+
+Co-location matters: ranker ↔ feature store should be in the same AZ.
+
+## Real-time signals
+
+Every user action — watch, skip, like, share — is a signal.
+
+```
+Client → event → Kafka → stream aggregator → online feature store
+                                                     │
+                                                     ▼
+                                             (ranker reads directly)
+```
+
+End-to-end: ~5 seconds from skip to feature update. That's what makes TikTok feel reactive.
+
+## Cold start
+
+- **New user.** No history. Use demographics (geo, device, time of day) + light exploration. Over 20-30 videos, build a profile. First-session models are a separate research area.
+- **New video.** No engagement history. Use content embeddings (video → ML-extracted features) + creator history. Boost exposure to a small test audience; promote on positive signal.
+
+## Video serving
+
+- Videos are short (median 15-60s), high-bitrate, played immediately.
+- Pre-generate adaptive bitrate variants on upload.
+- Aggressive CDN caching — a trending video becomes a de facto broadcast.
+- Pre-fetch the next video while current is playing (reduces time-to-first-frame to zero).
+
+## What I'd flag as risks
+
+- **Ranker latency.** Any model that doesn't fit the budget gets dropped. The engineering constraint shapes the model, not the other way around.
+- **Filter bubbles.** The ranker converges on narrow preferences. Explicit exploration + diversity rules fight this — but it's a business/ethics decision, not pure optimization.
+- **Fairness and content safety.** Rankers must not discriminate on protected attributes, must not amplify harmful content. Separate classifiers run in the pipeline.
+- **Feedback loops.** Signals feed the model that generates the signals. Can magnify small biases quickly.
+
+## Interview pitfalls
+
+- Reaching for fan-out. This is not a social feed; nobody's follower graph determines the feed.
+- Not distinguishing candidate generation from ranking. They're different stages with different models.
+- Treating it as a batch job. Signals must propagate in seconds, not hours.
+- Ignoring the serving story. A ranker that picks the perfect video but takes 2s to deliver it is useless.

@@ -1,0 +1,142 @@
+---
+slug: design-stripe
+title: Design Stripe
+prompt: Design a payments platform. Merchants integrate an SDK, their customers submit card details, Stripe processes the payment through card networks, settles money to merchants. 1M merchants, 10B API calls/month, exactly-once payment semantics, PCI compliance.
+summary: Idempotency, financial correctness, the PCI boundary, the ledger, and card-network integration. The archetypal 'money-moves' system design.
+references:
+  - idempotent-consumer
+  - outbox-pattern
+  - saga-pattern
+  - event-sourcing
+rubric:
+  - Idempotency keys are called out explicitly, with the retry story.
+  - PCI scope is drawn — what touches card data vs what doesn't.
+  - The ledger is append-only and double-entry.
+  - Payment is a saga, not a transaction, with compensations.
+  - Card-network integration is asynchronous with a reconciliation loop.
+  - Discussed fraud scoring as a pre-authorization step.
+---
+
+## Numbers first
+
+- 1M merchants, 10B API calls/month = **~4k API calls/sec** average, 20k/sec peak.
+- Payments: say 10% are charges, 1B charges/month = **400 charges/sec** average, 2k/sec peak.
+- PCI data is a small fraction of records but 100% of the audit cost.
+
+Payment volume is modest — Stripe, Visa, Mastercard process at the low thousands of TPS globally. What's hard is **correctness**, not throughput.
+
+## The idempotency-key contract
+
+Every POST that could modify state takes an `Idempotency-Key` header. See [idempotent consumer](/topic/idempotent-consumer).
+
+```
+POST /v1/charges
+Idempotency-Key: ck_abc123
+{ amount: 2500, currency: "usd", source: "tok_visa", ... }
+```
+
+The server:
+1. Looks up `ck_abc123` in a dedicated store.
+2. Hit → return the saved response (the exact same response as the first time).
+3. Miss → process the request, save (key → response) within the same transaction.
+
+Scope: per-merchant account. Retention: 24h. This single primitive is what makes "retry safely on network failure" a real guarantee.
+
+## PCI scope — the boundary
+
+```
+                   PCI scope (audit heavy)
+    ┌───────────────────────────────────────────────┐
+    │                                               │
+    │   Card-collection iframe / mobile SDK         │
+    │             │                                 │
+    │             ▼                                 │
+    │   Tokenization service                        │
+    │             │                                 │
+    │             ▼                                 │
+    │   Card vault (encrypted, HSM-backed)          │
+    │                                               │
+    └───────────────┬───────────────────────────────┘
+                    │ token (not card data)
+                    ▼
+     ┌──────────────────────────────────┐
+     │ API Service                      │
+     │ Ledger                           │  ← outside PCI; only tokens
+     │ Dashboards                       │
+     │ Analytics                        │
+     └──────────────────────────────────┘
+```
+
+**Nobody outside PCI scope ever sees raw card data.** Merchants, dashboards, your analytics — all work with tokens. This drastically shrinks the audit surface.
+
+## The ledger
+
+Append-only, double-entry. Every event has two sides:
+
+```
+Charge created:
+  Debit:  customer account (receivable)   +$25.00
+  Credit: merchant payable                +$25.00
+
+Charge settled (money arrives):
+  Debit:  Stripe bank                     +$25.00
+  Credit: customer account (receivable)   +$25.00
+
+Payout to merchant:
+  Debit:  merchant payable                +$25.00
+  Credit: Stripe bank                     +$25.00
+```
+
+Ledger is the system of record for money. Any discrepancy between the ledger and bank reality is a bug — reconciliation jobs run nightly to catch it.
+
+See [event sourcing](/topic/event-sourcing) — the ledger is exactly this pattern applied to money.
+
+## Payment as a saga
+
+```
+Create charge → Fraud score → Auth with card network → Capture
+    │             │                │                      │
+    │             │                │                      └─► Compensation: refund
+    │             │                └─► Compensation: void auth
+    │             └─► No compensation (just reject)
+    └─► No compensation (just reject)
+```
+
+Each step is a local transaction. Compensations are explicit. See [saga pattern](/topic/saga-pattern).
+
+**Auth + capture** is one example of this pattern baked into the card network: auth now, capture later (within 7 days typically). This is why charges can show as "pending" for days.
+
+## Async card-network integration
+
+Card networks (Visa, Mastercard) are:
+- Slow (100ms–few seconds per auth).
+- Occasionally unreliable (timeouts, slow responses, discrepancies).
+- Batch-oriented for settlement (money arrives T+1 or T+2 days later).
+
+Design:
+- **Async worker pool** per acquirer bank.
+- **Retry policy** with exponential backoff and a maximum.
+- **Reconciliation job** nightly — compare our ledger to the network's settlement file; surface discrepancies.
+- **Webhooks** notify merchants on state changes.
+
+## Fraud scoring
+
+Pre-authorization: a model scores the attempted charge on features (card BIN, geo, device, velocity, past behavior). High-score charges get:
+- Auto-blocked, or
+- Sent to 3D Secure for additional verification.
+
+Features come from a feature store (Redis) + historical aggregates (ClickHouse). Latency budget: ~100ms.
+
+## What I'd flag as risks
+
+- **Retries without idempotency** = duplicate charges. The idempotency key store itself must be highly available and transactional with the primary DB.
+- **Clock skew in the ledger.** Nanosecond-precision timestamps + monotonic clocks + careful ordering. "Which happened first" sometimes determines legal outcome.
+- **PCI scope creep.** A single endpoint that accidentally logs card data pulls your whole observability stack into PCI scope. Automated detection + rejection of PANs in logs is a must.
+- **Webhook reliability.** Merchants depend on webhooks for order fulfillment. Retry with backoff, signed payloads, replay protection. See [outbox pattern](/topic/outbox-pattern).
+
+## Interview pitfalls
+
+- Treating payment as 'POST /charges, hit the DB, done.' The async dance with the card network is the whole system.
+- Not mentioning idempotency keys. Guaranteed follow-up.
+- Storing card numbers in your app DB. PCI scope just exploded.
+- Single DB transaction across user DB + payment DB + external card network. Doesn't exist; it's a saga.

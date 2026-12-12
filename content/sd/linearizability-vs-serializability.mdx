@@ -1,0 +1,112 @@
+---
+slug: linearizability-vs-serializability
+title: Linearizability vs Serializability
+level: SD
+difficulty: Expert
+tags: [consistency, transactions, distributed]
+prerequisites: [consistency-models, isolation-levels]
+summary: Two words candidates use interchangeably, badly. Linearizability is about *single* operations across replicas. Serializability is about *multiple* operations in one transaction. Both strong, orthogonal, often combined.
+nextLevel:
+  - quorum-math
+  - raft-consensus
+---
+
+## The distinction in one paragraph
+
+**Linearizability**: a correctness guarantee for *single-object, single-operation* interactions. Every operation appears to take effect atomically at some point between its invocation and response, and the order respects real time. Distributed systems property.
+
+**Serializability**: a correctness guarantee for *transactions involving multiple operations*. Any interleaving of concurrent transactions appears to produce the same result as some serial execution. Database transaction property.
+
+They are orthogonal. You can have linearizability without serializability, serializability without linearizability, both, or neither.
+
+## Linearizability — the distributed side
+
+**Setting**: multiple nodes with replicated data. Many clients issuing single operations (`get`, `set`, `cas`).
+
+**Guarantee**: reads see the latest acknowledged write. If client A writes x=5 and acknowledges, then client B reads x, B sees 5 (or something newer). The global order of operations respects wall-clock time.
+
+**Example**: a distributed counter. If client A does `counter += 1` and ack'd, client B's subsequent `GET counter` must see the increment.
+
+**Who gives it**: Spanner, etcd, ZooKeeper. Quorum reads + writes (`R + W > N`) help but don't alone guarantee it — you need read repair, fencing, or [consensus](/topic/raft-consensus).
+
+**Who doesn't**: DynamoDB (default), Cassandra, Riak. They offer "last write wins" or eventual consistency. Reads can see stale data even after a write ack.
+
+## Serializability — the database side
+
+**Setting**: multiple transactions, each multiple reads and writes, running concurrently.
+
+**Guarantee**: the outcome is equivalent to running the transactions one at a time in *some* serial order. The actual order doesn't have to match wall clock.
+
+**Example**: T1 moves $100 from account A to B; T2 reads the total balance across A+B. If T1 and T2 run concurrently under serializable isolation, T2 sees either the pre-T1 totals or the post-T1 totals, never a mix.
+
+**Who gives it**: Postgres (`SERIALIZABLE` isolation, SSI implementation), SQL Server (`SNAPSHOT + SERIALIZABLE`), Spanner.
+
+**Who doesn't**: most DBs at their default isolation (Read Committed) — they allow phantoms, non-repeatable reads, write skew.
+
+## Four combinations
+
+| | Serializable | Not serializable |
+|---|---|---|
+| **Linearizable** | Strict serializability (Spanner, VoltDB) | Linearizable KV store (etcd, ZooKeeper) |
+| **Not linearizable** | Serializable snapshot isolation (Postgres single-node) | Most defaults (Read Committed, eventual) |
+
+### Both — "strict serializability"
+
+Spanner, VoltDB, FoundationDB. Strongest possible guarantee — serializable transactions respecting real-time order globally. Expensive, but the right choice for ledgers and financial correctness.
+
+### Linearizable only
+
+A distributed key-value store where every operation is single-key. etcd, ZooKeeper. You can do `cas(key, old, new)` safely across clients, but you don't have multi-key transactions.
+
+### Serializable only
+
+Single-node Postgres at `SERIALIZABLE` isolation. Transactions behave as if run serially — but on one node, not across a distributed system. Scaling it is a different problem.
+
+### Neither
+
+Cassandra default. Fast, available, cheap. Correct for workloads where eventual consistency is acceptable.
+
+## Why the confusion
+
+Both words start with "s" or "l," both sound like "strong consistency," both get used in marketing. Concrete differences:
+
+- Linearizability is about *where*: operations seen in the right order *across replicas*.
+- Serializability is about *how many operations*: multi-step transactions seen as atomic *against other transactions*.
+
+A system that offers "strong consistency" might mean either, both, or neither — read the docs.
+
+## In practice
+
+- **Building a distributed counter**: need linearizability. Not necessarily multi-op transactions.
+- **Transferring money between accounts atomically**: need serializability. Plus linearizability if the accounts are on different nodes.
+- **Collaborative editing**: don't need either; need CRDTs or OT. Different consistency model entirely.
+- **Session state**: often read-your-writes (weaker than linearizability) is enough.
+
+## Jepsen — the reality check
+
+Kyle Kingsbury's Jepsen testing framework has spent 10+ years finding gaps between databases' claimed consistency and actual behavior. The pattern: vendors claim "linearizable" or "serializable," Jepsen finds anomalies under partitions or clock skew, vendors fix (or rename).
+
+Reading Jepsen reports is the most efficient way to learn what these words actually mean in production systems.
+
+<ProsCons
+  pros={[
+    "Precise vocabulary for strong-consistency claims; cuts through marketing.",
+    "Enables layering: a system with linearizable single-ops + application-side serialization can give per-object strong guarantees.",
+    "The distinction clarifies why Spanner is 'stricter' than etcd — same distributed strength, more operations.",
+    "Guides the right tradeoff: weaker consistency models are cheaper and faster; strict serializability is expensive for good reasons.",
+  ]}
+  cons={[
+    "Nuance that even senior engineers get wrong; miscommunication is a real cost.",
+    "Vendor terminology diverges from standard definitions — 'strong consistency' means different things across products.",
+    "Hard to test — Jepsen shows how hard, and how often production systems have gaps.",
+    "The cost of strict serializability (write latency, availability tradeoffs) is sometimes paid when a weaker model would have sufficed.",
+  ]}
+  realWorld="Google Spanner pioneered strict serializability at planetary scale using TrueTime. CockroachDB and YugaByte offer serializable isolation with HLC-based ordering (stricter than snapshot isolation, not quite linearizable). Jepsen famously found that many 'serializable' databases weren't — the public reports forced fixes at MongoDB, Cassandra, YugaByte, and others. The Herlihy & Wing 1990 paper that introduced linearizability remains the standard reference."
+/>
+
+## Interview pitfalls
+
+- Using 'strongly consistent' without qualifying. Does it mean linearizable? Serializable? Both?
+- Claiming a quorum-based KV store (DynamoDB consistent reads) is serializable. It isn't — it's linearizable for single keys only.
+- Mixing up [isolation levels](/topic/isolation-levels) (DB concept) with consistency models (distributed systems concept). They're related but different.
+- Over-reaching for strict serializability. Payment ledgers deserve it; feed timelines don't.

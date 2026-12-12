@@ -1,0 +1,94 @@
+---
+slug: websockets
+journey: drift
+part: 3
+title: How WebSockets replaced polling and made the map come alive
+chirpMoment: Month 4. Riders complain that drivers "disappear" from the map. Drivers actually there, HTTP polling just misses the update. Driver-side battery drain is the other complaint.
+topic: websockets-at-scale
+topics: [websockets-at-scale, real-time-delivery-patterns]
+---
+
+**Saturday, 11:40 AM.** Meera dropped a WhatsApp voice note into the engineering group. It was a recording of Suresh, in Hindi-ed English, saying something that sounded like, *Madam, the battery dies before the lunch. Four hours and it is dead. We have to charge at the stand.*
+
+Then a second voice note from a rider: *The driver vanishes. I see him, I blink, he is somewhere else. Then he is gone. Then he is back. It is like a ghost.*
+
+Two different problems. Both the polling loop's fault.
+
+Arjun played the voice notes twice while he made tea. The driver app's background loop sent GPS to `/heartbeat` every ten seconds. The rider app's foreground loop fetched `/nearby-drivers` every three. The driver side drained batteries because the radio didn't get to sleep. The rider side showed teleporting pins because the rider's refresh and the driver's heartbeat weren't in sync — a driver that moved sixty meters in those seven overlapping seconds looked like it had jumped. And every rider refresh re-ran the geospatial query on Postgres whether or not anything had actually changed.
+
+He drew the problem on the Post-it stack on his desk. Two arrows, both ticking.
+
+```
+[driver phone]  ──tick──►  /heartbeat (10s)
+[rider phone]   ──tick──►  /nearby-drivers (3s)
+```
+
+He drew a line through both arrows and replaced them with something continuous.
+
+```
+[driver phone]  ═══════►  push lat/lng (2s)
+[rider phone]   ◄═══════  push driver updates (as they happen)
+```
+
+Pipes, not ticks.
+
+**Afternoon.** He wrote it out in a Notion page for Meera, because she liked the architecture explained in words before the code existed:
+
+> We open one persistent connection per phone. The driver's phone streams location updates along it. The rider's phone receives nearby-driver updates along it. Nothing polls. Nothing re-asks. The server pushes.
+
+"WebSockets," she wrote back.
+
+"WebSockets."
+
+"Why didn't we start with this."
+
+"Because for 40 drivers polling was fine. For 50,000, it isn't."
+
+**The next morning.** Arjun made the prototype in two hours. He stood up a separate Node process that did nothing but hold WebSocket connections. Drivers connected on going online. The connection stayed open; location updates flowed as frames, two seconds apart, no HTTP framing, no connection setup tax. The driver app went from waking its radio every ten seconds to waking it every two — on the face of it that sounded worse, but the handshake overhead was gone, which meant the CPU and radio stayed in a lower state between frames. He borrowed a Realme phone from a driver stand near his office for a battery test. The old polling version drained 14% per hour. The WebSocket version drained 6%. Suresh would have his four hours and more.
+
+The rider side was the easier half. The rider app opened a WebSocket when it entered the *finding a ride* screen. The server pushed the current set of nearby drivers, then streamed deltas as drivers in the rider's cell moved or came online. The map, instead of redrawing every three seconds, got smooth animation — a pin that slid, not teleported.
+
+Meera watched a demo on a laptop at Blue Tokai and actually said *oh*.
+
+## The fleet math
+
+Fifty thousand concurrent drivers. One open TCP connection each. Each connection cost about thirty kilobytes of memory and a file descriptor. One Node process could comfortably hold about ten thousand connections before the event loop started feeling it.
+
+Arjun drew the math. Fifty thousand divided by ten thousand per process was five processes. He added three for headroom and because nobody runs a fleet of five. Eight WebSocket instances, behind nginx with sticky sessions so a driver's connection pinned to one instance for its life. Each instance subscribed via Redis pub/sub to the geohash cells its drivers lived in.
+
+```
+driver lat update  ──►  WebSocket instance (holds driver)
+                   ──►  PUBLISH location:{geohash_cell} {driver_id, lat, lng}
+                   ──►  (other) WS instances subscribed to that cell
+                   ──►  push to riders watching that cell
+```
+
+He wrote the diagram up on the whiteboard in Lower Parel and stood back from it. The thing he liked about it was how boringly it scaled. Need more capacity? Add another WebSocket instance. Rebalance via consistent hashing. The drivers didn't notice. The riders didn't notice. The architecture scaled horizontally and nothing was clever about it, which was the mark of an architecture that was going to survive.
+
+## What he almost got wrong
+
+He almost put everything on WebSockets. Including the *book-a-ride* flow, which was a one-shot request-response — rider presses, server picks a driver, server returns the driver's details. A WebSocket for that was ceremony without payoff. For a quarter, Drift maintained two code paths for book-a-ride — the WebSocket one and the HTTP one, left over from the old app — and every bug was twice as hard to diagnose. Arjun spent a Saturday afternoon tearing out the WebSocket path.
+
+The rule he wrote on the whiteboard afterward, in all caps, lasted longer than any other diagram he ever drew:
+
+> **WEBSOCKETS FOR STREAMS. HTTP FOR TRANSACTIONS.**
+
+Driver location was a stream. It was a WebSocket.
+Book-a-ride was a transaction. It was an HTTP POST.
+Chat between rider and driver was a stream. It was a WebSocket.
+Fare calculation was a transaction. It was an HTTP POST.
+
+He called it the WS/HTTP rule and said it out loud at every engineering sync for the next two years.
+
+## The deploy that scared him
+
+Deploying the WebSocket fleet the first time scared him more than he expected. He realized, on the morning of the first push, that restarting a WebSocket instance meant dropping thousands of connections at once. The driver apps would reconnect — he had written the reconnect logic — but all of them, simultaneously, within a second. A reconnect storm.
+
+He rolled it a different way. He drained one instance at a time. The load balancer stopped routing new connections to the draining one. Existing connections were nudged to disconnect in a trickle — fifty at a time, every two seconds — so they reconnected to other instances in a stream rather than a flood. He called it *rolling drain*. He told Meera about it at dinner and she listened and said, "You are becoming a networks person." He had not expected that to feel like a compliment, but it did.
+
+## The topics that fixed this
+
+- **[WebSockets at scale](/topic/websockets-at-scale)** — connection fleets, sticky routing, deploy strategies.
+- **[Real-time delivery patterns](/topic/real-time-delivery-patterns)** — the push/pull/SSE/WebSocket decision tree and when each fits.
+
+**What broke next**: two riders got assigned the same driver, three seconds apart.

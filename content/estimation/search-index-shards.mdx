@@ -1,0 +1,24 @@
+---
+slug: search-index-shards
+title: Search index — shard count for 10B documents
+prompt: You're building a search service over 10B documents. Average document is 2 KB of indexed text, which produces an inverted index of roughly 1 KB per doc after tokenization. Target shard size is 50 GB (large enough for efficient search, small enough for fast recovery). Estimate shard count and replication-aware node count assuming 3× replication.
+expectedRange: 200-400 primary shards, 600-1200 node-shards total
+category: storage+architecture
+hints:
+  - Shard count = total index size / target shard size.
+  - Each primary shard needs replicas on separate failure domains.
+---
+
+## Reference working
+
+- Total indexed data: 10B × 1 KB = **10 TB index**
+- Primary shards at 50 GB each: 10 TB / 50 GB = **200 shards**
+- With 3× replication: 200 × 3 = **600 shard-replicas**
+- Assuming each node can hold 2–3 shards comfortably: **200–300 nodes**
+
+## What strong answers add
+
+- Flag that real search clusters leave headroom — provision at 60–70% storage, not 100%.
+- Note that very large shards (> 50 GB) make rebalancing and recovery slow, which is the actual constraint on shard size.
+- Mention the routing strategy — by doc ID (uniform), by tenant (data locality), or by field (specialized shards).
+- Discuss cross-shard scatter-gather at query time — latency goes up with shard count because you wait for the slowest.

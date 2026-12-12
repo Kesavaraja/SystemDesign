@@ -1,0 +1,88 @@
+---
+slug: saga-pattern
+title: Saga Pattern
+level: HLD
+difficulty: Intermediate
+tags: [transactions, consistency, workflows]
+prerequisites: [event-driven-architecture]
+summary: Distributed transactions without 2PC. A long sequence of local transactions, each with a compensating undo. The pattern every microservices payment flow eventually reinvents.
+nextLevel:
+  - outbox-pattern
+  - event-sourcing
+---
+
+## Why sagas exist
+
+Two-phase commit (2PC) works beautifully across one DB. Across microservices it falls apart: blocking locks across network boundaries, coordinator failure stalls everyone, no vendor supports cross-cloud XA transactions in practice.
+
+A saga replaces the one big transaction with a chain of small ones:
+
+```
+Place order → Reserve inventory → Charge card → Notify fulfillment
+    ✓            ✓                    ✗ (card declined)
+```
+
+If step `k` fails, you run compensations for steps `k-1, k-2, ..., 1` in reverse. Not rollback — *compensation*. The inventory reservation gets released. The order gets marked cancelled. The card charge gets refunded (if it happened).
+
+## Two flavors
+
+**Choreography (event-driven).** Each service listens for events, does its work, emits the next event. No central coordinator.
+
+```
+OrderCreated → InventoryService → InventoryReserved → PaymentService → PaymentCharged → ...
+```
+
+Pros: no SPOF, naturally decoupled. Cons: the flow is implicit — nobody can draw it without reading every service.
+
+**Orchestration (centralized).** A saga orchestrator calls each service in sequence, tracks state, decides what to do on failure.
+
+```
+Orchestrator → Inventory.reserve() → Payment.charge() → Fulfillment.notify()
+            ← OK ↙              ← OK ↙            ← OK ↙
+```
+
+Pros: the flow is explicit, you can see it in one place. Cons: the orchestrator is a thing you now have to run (Temporal, Cadence, AWS Step Functions).
+
+Choice: more than ~3 steps or any conditional branching → orchestration. Simple 2-step flows → choreography is fine.
+
+## Compensations are not rollbacks
+
+- A rollback undoes a transaction that never committed.
+- A compensation **commits a new transaction that offsets a prior one that already committed**.
+
+The business sees both. If a charge is reversed, the customer sees the charge *and* the refund on their statement. If inventory is reserved and released, a 5-minute window existed where the item was "unavailable." Design compensations as first-class business events.
+
+Some actions have no compensation: you can refund a payment but you can't un-send an email. Order the saga so irreversibles happen *last*.
+
+## Saga requires every step to be idempotent
+
+Every step may be retried. The payment service might charge the card, respond slowly, the orchestrator times out, retries — and now the card is charged twice. Fix: idempotency keys per saga instance (see [Idempotent Consumer](/topic/idempotent-consumer)). Not optional.
+
+## The hard parts
+
+- **Partial compensation failure.** The order fails, you try to refund, the payment service is down. Now what? Usually: persist the compensation intent, retry forever, page a human after 24h. There is no clean answer.
+- **Semantic locks.** Between "inventory reserved" and "payment charged", the item is in limbo. Reads see it as unavailable. If the saga stalls, you're holding business locks across minutes or hours.
+- **No isolation.** A saga cannot make concurrent operations see a consistent view. Another customer may see the inventory as available 100ms after you reserved it (depending on how the reservation is modeled).
+
+<ProsCons
+  pros={[
+    "No distributed locks, no XA, no blocking across services.",
+    "Each step is a plain local transaction — the services stay simple.",
+    "Explicit compensation makes failure modes visible to the business.",
+    "Scales horizontally: the orchestrator is one process; the work is distributed.",
+  ]}
+  cons={[
+    "No isolation — intermediate states are visible to other transactions.",
+    "Compensations are business logic, not a technical afterthought — 2× the design work per step.",
+    "Debugging a stuck saga across 5 services and 3 regions is operational misery.",
+    "Semantic locks hold business state in limbo for the saga's duration.",
+  ]}
+  realWorld="Uber's trip lifecycle is a classic saga: ride requested → driver matched → trip started → trip ended → payment captured → driver paid. Each step is a Cadence (now Temporal) workflow with explicit compensations for cancellation. Netflix's billing uses Conductor orchestration — about 30M sagas per day across subscription changes, plan upgrades, and refunds, with ~99.99% complete-without-manual-intervention rate."
+/>
+
+## Interview pitfalls
+
+- Suggesting 2PC across microservices. The interviewer is waiting for you to walk it back.
+- Forgetting the idempotency requirement. Every retryable step needs a key.
+- Not naming an orchestrator (Temporal / Step Functions / Camunda). "We'll build our own" is the wrong answer; the stuck-saga retry logic is 6 months of work.
+- Ignoring the "cannot undo" category — emails sent, external APIs invoked, physical goods shipped. Put them last.

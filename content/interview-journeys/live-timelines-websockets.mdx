@@ -1,0 +1,35 @@
+---
+slug: live-timelines-websockets
+title: Live timelines at 50M events a day
+scenario: Chirp's betting the next release on live timelines. Design the delivery layer.
+journeyRef: chirp:real-time
+level: L5
+duration: 45 min
+---
+
+## The setup
+
+Chirp is 24 months in. The product bet for Q3 is live timelines — new posts appear without refresh. Push, don't pull. Maya pitches it at the all-hands and the room cheers. Priya does not cheer; she says *"50 million posts a day, all fanned out to active timelines. Let's talk."*
+
+Your job: design the delivery layer. 4M DAU, peak concurrent connections estimated at 800K. Users expect sub-second freshness. Mobile users should not be battery-drained.
+
+## What a strong answer covers
+
+- **Transport choice.** WebSockets for actives; SSE for read-only feeds (simpler, no reverse channel); long-poll fallback for enterprise networks. Native mobile uses platform push for background delivery, WebSocket only when app is foreground. State the choice per client state, not globally.
+- **Connection layer.** Stateful servers hold the WebSocket connections. Each connection is pinned to one server; a lightweight presence store (Redis) maps `user_id → connection_server`. Horizontal scale by adding servers; connection draining on deploy.
+- **Fan-out.** When a post is created, it hits the post-event bus. A fan-out service subscribes, computes the follower list, and for each follower looks up their connection server (if online) and forwards. Batching: a single push can carry multiple posts if they arrived in the same tick.
+- **Online vs offline.** Only push to online followers. Offline users get the post via their normal timeline-build on next load. This cuts fan-out work by 80%+ at any moment.
+- **Celebrity fan-out.** Use the hybrid strategy already in place: celebrity posts land in a shared cache; followers pull on next open. Don't fan-out-on-write to 10M followers.
+- **Battery.** Heartbeats on a long interval (30–60s). No busy ticks. Coalesce multiple events into one frame. On mobile, prefer platform push when the app isn't foregrounded.
+- **Ordering & delivery guarantees.** Per-recipient ordering, not global. At-least-once with client-side deduplication (by `post_id`). Reconnect: client sends `last_seen_server_seq`; server replays from that point.
+- **Capacity math.** 800K connections. Per server, 50K connections is comfortable with modern event loops — so ~16 servers plus 50% headroom.
+
+## Probing questions
+
+- A user is connected on phone and laptop. Two deliveries or one?
+- Fan-out is stuck for 30 seconds on a Kafka hiccup. What does the user see?
+- The moderation team flags a post 10 seconds after fan-out. Can you un-push?
+
+## One-line hint
+
+Decide first: who is connected, who isn't, and how the two populations converge on the same timeline when the disconnected user reopens the app.

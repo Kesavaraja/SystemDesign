@@ -1,0 +1,39 @@
+---
+slug: drift
+title: Drift — a rideshare app from one city to five countries
+subtitle: One developer, one rideshare product, four years. Every matching, routing, and payment wall mapped to the pattern that broke through it.
+hero: A rideshare MVP that outgrew every stage of its own architecture — from a single city to five countries.
+product: Drift (a rideshare and delivery app)
+duration: 4 years
+finalScale: 2M rides/day · 180K active drivers · 5 countries
+topicsUsed:
+  - geospatial-indexing
+  - websockets-at-scale
+  - real-time-delivery-patterns
+  - distributed-lock
+  - rate-limiter-token-bucket
+  - hot-key-mitigation
+  - saga-pattern
+  - idempotent-consumer
+  - circuit-breaker
+  - bulkhead-isolation
+  - backpressure
+  - sharding-strategies
+  - slos-and-error-budgets
+  - observability-golden-signals
+  - multi-region-active-active
+  - crdts
+  - outbox-pattern
+  - event-driven-architecture
+  - change-data-capture
+  - message-broker-comparison
+tags: [rideshare, real-time, geospatial]
+---
+
+> "Drift isn't real. The story is a composite of the patterns Uber, Lyft, Ola, Grab, and Bolt reached for — in the order the problems actually arrived. Each part is one pattern you can name afterward: the moment it was forced, what changed, what it cost."
+
+Arjun built Drift alone in a one-bedroom in Mumbai. Rickshaw drivers he knew were losing fares to middlemen; he thought a direct-booking app could fix it.
+
+Four years later, Drift runs in five countries, moves 2 million rides a day, and the architecture looks nothing like week one — because every piece of it was added the week the business actually broke without it.
+
+Each part below is one of those breaking moments: the problem that forced the pattern, and the pattern that absorbed it. Read in order for the full arc, or jump to a part that matches something you're facing now.

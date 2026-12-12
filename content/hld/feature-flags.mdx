@@ -1,0 +1,103 @@
+---
+slug: feature-flags
+title: Feature Flags
+level: HLD
+difficulty: Beginner
+tags: [delivery, experimentation, kill-switch]
+prerequisites: [load-balancing]
+summary: Decouple deploy from release. Ship dark, enable per user segment, roll back instantly without a redeploy. The one-line config that paid for itself the first time production caught fire.
+nextLevel:
+  - circuit-breaker
+  - event-driven-architecture
+---
+
+## The four roles a flag plays
+
+A single tool, four very different jobs — each with different requirements.
+
+1. **Release flag.** Hide an in-progress feature until QA + legal + marketing all sign off. Short-lived (days to weeks). Low read volume.
+2. **Experiment flag.** A/B test. Assigns users to variants deterministically, metrics attributed by variant. High read volume (every request).
+3. **Ops / kill switch.** `payments_v2_enabled`. Turn a code path off *right now* during an incident, without a deploy. The highest-leverage flag type.
+4. **Permission / entitlement.** `customer_can_use_premium_report`. Long-lived. Overlaps with authorization — often better handled by an authz service.
+
+## What a flag check looks like
+
+```ts
+if (flags.isEnabled('payments_v2', { userId, country, plan })) {
+  return paymentsV2(order)
+}
+return paymentsV1(order)
+```
+
+- Context goes into the check (user, geo, device, plan).
+- The flag service returns a boolean (or a variant string for experiments).
+- Evaluation is **fast** (< 1ms) because it's called on every request.
+
+## Architecture
+
+```
+┌─────────────┐    SDK polls/streams     ┌────────────────┐
+│  App code   │◄───────────────────────  │ Flag service   │
+│  (check)    │     rules + segments     │ (control plane)│
+└─────────────┘                          └────────────────┘
+                                             ▲
+                                             │ CRUD
+                                   ┌─────────┴────────┐
+                                   │  Admin UI        │
+                                   └──────────────────┘
+```
+
+The SDK caches rules locally. The check is in-process — no network call per request, otherwise you've just put the flag service in every critical path. Updates stream to SDKs over SSE or long-poll with a few seconds of lag.
+
+## Targeting rules
+
+The rules engine is what separates toy flags from production flags:
+
+- **Percentage rollouts.** 1%, 10%, 50%, 100%. Must be *sticky* per user — rehashing on each check gives flickering.
+- **Attribute matching.** `country IN [US, CA]`, `plan = enterprise`, `createdAt > 2026-01-01`.
+- **Segments.** "beta testers" = a reusable set. Flag enabled for `segment: beta-testers` → changes apply to the segment, not the flag.
+- **Mutual exclusion.** Running two experiments on checkout? Hash the user across both so they can't be in both arms at once, or treat it as a multi-variate experiment.
+
+Stickiness is non-negotiable: `hash(userId + flagKey) mod 100 < percentage`.
+
+## The hidden costs
+
+- **Flag debt.** Teams add flags, rarely remove them. After 18 months you have 400 flags, nobody knows which are safe to delete, every one is a dead branch in the code. Fix: TTL every flag; one is "temporary" by default, promote to "permanent" explicitly.
+- **Testing combinatorics.** With N boolean flags, there are 2^N possible code paths. You can't test all of them. Discipline: flags are either permanent kill switches (test both states) or short-lived release flags (test the enabled state + the disabled fallback, then delete after rollout).
+- **Flag-dependent correctness bugs.** Flag `A` on + flag `B` off produces a bug nobody has ever seen in staging. Only surfaces at 2 am on a Saturday.
+- **Observability.** Every flag evaluation should be loggable. When a bug correlates to a flag change, you want to see "the % went from 10% to 25% at 14:32" on the same graph as the error spike.
+
+## Build vs buy
+
+| | DIY | Vendor (LaunchDarkly, Statsig, Unleash) |
+|---|---|---|
+| Rollout rules | Yours to build | Rich, battle-tested |
+| Latency | ~0 (local file) | SDK caches — ~0 for reads, few sec staleness for updates |
+| Experiment analytics | Build your own stats pipeline | Included |
+| Cost | Engineering time + ongoing | $$–$$$ per month |
+| Right when | fewer than 10 flags, no experimentation | Any serious team |
+
+A frequent compromise: use the vendor for the control plane + SDK, but reimplement the kill-switch path on top of config in a config store (etcd, S3) so you're never down because the vendor is.
+
+<ProsCons
+  pros={[
+    "Decouples deploy from release — ship at any time, enable when ready.",
+    "Instant rollback without a redeploy — the ops kill switch alone pays for the whole system.",
+    "Enables canary rollouts, dark launches, and A/B experiments on one primitive.",
+    "Cross-functional unlock: marketing, legal, QA can gate a feature without a code change.",
+  ]}
+  cons={[
+    "Flag debt accumulates — codebases of 1M LOC with 500 flags are routine and unmanageable.",
+    "Combinatoric testing is impossible; some flag combinations will surface only in prod.",
+    "The flag service becomes a dependency on the critical path — downtime there = downtime everywhere unless cached.",
+    "Vendor lock-in — SDK differences between LaunchDarkly, Statsig, etc. make migration expensive.",
+  ]}
+  realWorld="Google has run every change behind a flag for ~15 years; the number of flag evaluations exceeds the number of RPCs in some services. Facebook's GateKeeper (open-sourced as a design, not code) powers every A/B test and rollout — tens of thousands of active gates. LaunchDarkly, Statsig, and Optimizely compete in the vendor space; the one lesson they all teach is that experiment stat engines are hard enough that most teams should not build their own."
+/>
+
+## Interview pitfalls
+
+- Suggesting a database read on every flag check. The SDK must cache; the check must be in-process.
+- Not mentioning stickiness. Flickering percentage rollouts are a real production bug.
+- Forgetting the kill switch use case. Interviewers love the 'deploy stuck during an incident, now what?' question — flags are the answer.
+- No cleanup story. A flag system without TTLs and retirement workflow becomes technical debt within a year.

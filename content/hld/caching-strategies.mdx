@@ -1,0 +1,56 @@
+---
+slug: caching-strategies
+title: Caching Strategies
+level: HLD
+difficulty: Beginner
+tags: [performance, latency, consistency]
+prerequisites: [consistency-models]
+summary: Where to put the cache, when to update it, what to do when it lies. Four honest patterns.
+nextLevel:
+  - rate-limiter-token-bucket
+  - outbox-pattern
+---
+
+## The four patterns
+
+| Pattern | Who reads | Who writes | Invalidation |
+|---|---|---|---|
+| **Cache-aside** | App checks cache, falls through to DB, backfills | App writes DB, invalidates cache | Explicit |
+| **Read-through** | App asks cache; cache fetches DB on miss | App writes cache; cache writes DB | Through cache |
+| **Write-through** | App reads cache | App writes cache *and* DB synchronously | Through cache |
+| **Write-behind** | App reads cache | App writes cache; cache flushes to DB later | Through cache |
+
+Cache-aside is the pragmatic default — it keeps the cache out of your write path, which means a cache outage can't block writes.
+
+## The two hard problems
+
+1. **Invalidation.** When data changes, which keys to invalidate? Cache-aside pushes this to the app layer, which is where the business logic lives — but it's also where bugs live.
+2. **Stampedes.** A hot key expires, 10k requests all hit the DB. Fixes: single-flight (one lookup per key at a time), early refresh (refresh at 90% TTL), probabilistic early expiry.
+
+<ProsCons
+  pros={[
+    "Order-of-magnitude latency wins for read-heavy workloads.",
+    "Insulates DB from spikes.",
+    "Lets you scale reads horizontally without sharding the DB.",
+    "Opens the door to cheaper storage for the DB itself (SSD → disk).",
+  ]}
+  cons={[
+    "Staleness: your cache always lies, sometimes.",
+    "Invalidation bugs produce wrong answers, not slow ones — hard to notice.",
+    "Introduces a new failure mode (cache down) and a new hot spot (hot keys).",
+    "Capacity planning: TTLs, eviction policy, memory sizing are all your problem.",
+  ]}
+  realWorld="Twitter's timeline is read-heavy by a huge margin. A multi-layer cache (Redis in front, local LRU in each service) keeps DB reads under 5% of traffic. The classic bug: a celebrity's followers change by millions in a day, invalidating a materialized timeline cache becomes its own scheduling problem."
+/>
+
+## TTL vs invalidation
+
+- **TTL-only:** simple, eventually correct. Users see stale data for up to TTL seconds. Best for data where "a bit stale" is fine (feeds, counts).
+- **Explicit invalidation:** fresher but needs a reliable path from "data changed" to "cache invalidated". Easiest when wired through the [outbox pattern](/topic/outbox-pattern) — the same transaction that writes the DB emits an invalidation event.
+- **Hybrid:** short TTL as a floor, explicit invalidation for correctness.
+
+## In an interview
+
+- Always say *what* you're caching: query result, rendered HTML, materialized view, computed aggregate.
+- Say *where*: client, CDN, service-local, distributed. They have different hit rates and failure modes.
+- Say *how stale is acceptable* — that's the real spec.

@@ -1,0 +1,97 @@
+---
+slug: rate-limiter-token-bucket
+title: Rate Limiter — Token Bucket
+level: LLD
+difficulty: Intermediate
+tags: [backpressure, fairness, correctness]
+prerequisites: [caching-strategies]
+summary: A bucket refills at a steady rate. Each request takes one token. No token, no service. Simple, good enough for most cases.
+---
+
+## The algorithm
+
+Each key (user, IP, API key) has a bucket. The bucket:
+- Has a **capacity** `C` (max burst).
+- Refills at **rate** `R` tokens per second.
+- Starts full.
+
+Each request takes 1 token. If `tokens >= 1`, consume and serve. Otherwise, reject (429) or queue.
+
+Properties:
+- Allows bursts up to `C`.
+- Sustained rate is `R` per second.
+- Over any long window of size `W`, served requests ≤ `C + R·W`.
+
+## Pseudocode
+
+```ts
+function allow(bucket, now, cost = 1) {
+  const elapsed = now - bucket.lastRefill
+  bucket.tokens = Math.min(C, bucket.tokens + elapsed * R)
+  bucket.lastRefill = now
+  if (bucket.tokens < cost) return false
+  bucket.tokens -= cost
+  return true
+}
+```
+
+Note: you don't need a background refill task. You lazily update `tokens` on each access. One multiplication, one min, one comparison.
+
+## Distributed implementation (Redis)
+
+In a distributed service, you need shared state. Common pattern:
+
+```lua
+-- Redis Lua script, atomic
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local cost = tonumber(ARGV[2])
+local rate = tonumber(ARGV[3])
+local cap = tonumber(ARGV[4])
+
+local data = redis.call('HMGET', key, 'tokens', 'ts')
+local tokens = tonumber(data[1]) or cap
+local ts = tonumber(data[2]) or now
+tokens = math.min(cap, tokens + (now - ts) * rate)
+if tokens < cost then
+  redis.call('HMSET', key, 'tokens', tokens, 'ts', now)
+  redis.call('EXPIRE', key, 3600)
+  return 0
+end
+tokens = tokens - cost
+redis.call('HMSET', key, 'tokens', tokens, 'ts', now)
+redis.call('EXPIRE', key, 3600)
+return 1
+```
+
+One round-trip. Atomic. Scales to millions of keys.
+
+## Variants worth knowing
+
+- **Leaky bucket:** same math from a different angle. Requests join a queue that drains at rate `R`. Good when you want to *smooth* traffic rather than reject it.
+- **Fixed window counter:** cheapest, but has edge effects — a user can send `2×` the limit around the boundary.
+- **Sliding window log:** store every request timestamp, count the ones in the last `W` seconds. Correct but memory-heavy.
+- **Sliding window counter:** weighted average of current and previous fixed window. Cheap, good approximation. Cloudflare uses this.
+
+<ProsCons
+  pros={[
+    "Simple to implement, easy to reason about.",
+    "Allows bursts, which matches most human traffic patterns.",
+    "Lazy refill — no background work per bucket.",
+    "Composes naturally: per-user + per-IP + per-API-key in series.",
+  ]}
+  cons={[
+    "Distributed version needs a shared store (Redis). Single point of failure unless replicated.",
+    "Burst allowance can be abused by many colluding keys — pair with a global ceiling.",
+    "Rejecting under load is sometimes worse than queuing briefly — pick based on request shape.",
+    "Clock skew between nodes can create brief inconsistencies.",
+  ]}
+  realWorld="Stripe's API uses a per-API-key token bucket. Capacity is generous (burst to 100), rate is sustained (25/sec on standard keys). When you hit it, you get a 429 with a Retry-After header. The Redis-backed implementation serves ~1M checks per second globally."
+/>
+
+## Interview pitfalls
+
+- Confusing burst (`C`) with sustained rate (`R`). Both matter.
+- Forgetting to handle the clock: monotonic time, not wall clock.
+- Not setting an expiry on idle buckets — Redis memory grows forever.
+- Not deciding what to *do* on reject: 429 immediately? Retry-after? Queue with a timeout? Each has UX consequences.

@@ -1,0 +1,129 @@
+---
+slug: design-google-docs
+title: Design Google Docs
+prompt: Design a real-time collaborative document editor. Multiple users edit the same document simultaneously, each change appears on everyone's screen within 300ms, no edit is ever lost, offline edits sync on reconnect. 100M daily active users.
+summary: Operational Transformation vs CRDTs, presence, cursor sync, offline merge. The textbook interview on collaborative systems.
+references:
+  - event-sourcing
+  - sync-vs-async-communication
+  - sharding-strategies
+  - consistency-models
+rubric:
+  - Named OT or CRDT with reasoning for the choice.
+  - Treated the document as a log of operations, not a mutable blob.
+  - Designed per-document sharding (one "room" per document).
+  - Handled presence and cursor sync as separate ephemeral state.
+  - Discussed offline edit sync and conflict resolution.
+  - Addressed snapshotting so new joiners don't replay the full history.
+---
+
+## Numbers first
+
+- 100M DAU, ~5 docs edited/day → ~500M edit sessions/day.
+- Active collaborative docs at peak: ~5M concurrent.
+- Operations per active doc: 1-5 ops/sec per editor, 5 editors avg = 20 ops/sec/doc.
+- Peak global op rate: 5M × 20 = **100M ops/sec**. Needs to shard by doc.
+
+A doc with 10 concurrent users and 50 ops/sec is normal. A doc with 1000 users each typing is not; make the system tolerate the first, cap the second.
+
+## OT vs CRDT
+
+Two approaches to concurrent editing. Both guarantee **eventual convergence** — every client ends up with the same state regardless of op order.
+
+### Operational Transformation (OT)
+
+- Each op is `(user, op_type, position, content)`.
+- Server serializes ops, transforms each incoming op against ops that happened concurrently, broadcasts the transformed op.
+- Google Docs uses OT. Battle-tested but subtle — the transformation function is the hardest code anyone writes.
+
+### CRDT
+
+- Ops carry enough metadata (unique id + causal history) that concurrent ops commute mathematically.
+- Server just appends to a log. Clients merge locally. No transformation function.
+- Figma, Notion, Linear use CRDTs. Simpler protocol, heavier per-op payload.
+
+**For the interview**: Either is defensible. CRDT is the "modern" choice; OT is the "Google Docs did it this way" choice.
+
+## Architecture
+
+```
+          Client                             Client
+            │ ops                             │ ops
+            ▼                                 ▼
+    ┌───────────────┐                 ┌───────────────┐
+    │ Edge WS       │                 │ Edge WS       │
+    │ Gateway       │                 │ Gateway       │
+    └───────┬───────┘                 └───────┬───────┘
+            │                                 │
+            └────────────┬────────────────────┘
+                         ▼
+               ┌──────────────────┐
+               │  Document Node   │  ← per-doc actor, holds live state
+               │  (sharded by     │
+               │   doc_id)        │
+               └────────┬─────────┘
+                        │
+                 persist ops
+                        │
+                        ▼
+                 ┌──────────────┐
+                 │ Op log       │  ← append-only (Kafka, or sharded DB)
+                 │ (durable)    │
+                 └──────┬───────┘
+                        │ snapshot every N ops
+                        ▼
+                  Snapshot store
+                  (object storage)
+```
+
+- **Per-doc actor model.** One live process owns each active doc. Sharded by `doc_id`. All ops for the doc go through this actor — serialization happens here.
+- **Op log** per doc, append-only. Source of truth.
+- **Snapshots** every ~1000 ops. A new joiner loads the snapshot + any ops since.
+
+## Join flow
+
+1. Client opens doc → routed to the owning doc actor.
+2. Actor sends snapshot + ops since snapshot.
+3. Client applies, catches up, enters live mode.
+4. Client sends ops; each op is transformed (OT) or merged (CRDT) and broadcast to all open clients.
+
+## Presence and cursors
+
+Ephemeral — don't log them.
+
+- **Cursor positions** change every keystroke. Broadcast via a separate channel with no persistence. Loss is fine.
+- **Who's online in the doc.** In-memory on the doc actor; broadcast on join/leave.
+- Avatars + user colors — looked up once per session.
+
+Mixing these with ops in one stream is tempting and wrong; cursor churn would 10× the persistent write volume.
+
+## Offline sync
+
+Client applies ops locally, buffers them. On reconnect:
+
+1. Client sends `last_known_op_id`.
+2. Server replays ops since that id.
+3. Client replays its buffered ops over the server's view (transformation or CRDT merge).
+4. Final state is deterministic.
+
+The client must store its buffered ops in `localStorage` or IndexedDB — otherwise a browser close loses work.
+
+## Sharding and failover
+
+- **Per-doc shard** — doc_id → shard. Actor moves on failover.
+- A doc actor can serve ~1k ops/sec. Hot docs (large meetings, viral shared docs) might saturate one actor — split by section (a doc is really a sequence of blocks; each block can be its own actor), or cap concurrent editors.
+- Actor crash: the next instance recovers from the last snapshot + op log replay. Loss window: ops in flight but not yet persisted (seconds).
+
+## What I'd flag as risks
+
+- **Unbounded doc growth.** A 10-year-old doc has millions of ops. Snapshots must compact aggressively; old ops archived.
+- **Security.** Access control checked per op, not just per join — permissions can change mid-session.
+- **Rich content.** Text is easy. Tables, embedded images, comments each add their own op types and merge semantics. A table cell merge conflict can look very different from a text merge conflict.
+- **Version history and revert.** Users expect to see "who changed what, when" and to roll back. Op log already has it; the UI is the hard part.
+
+## Interview pitfalls
+
+- Treating the doc as a mutable JSON blob. You'll overwrite other users' edits.
+- Not naming OT or CRDT. 'Just resolve conflicts somehow' is not an answer.
+- Ignoring the per-doc actor sharding — without it, globally-serialized ops do not scale.
+- Forgetting presence and cursors need their own path.

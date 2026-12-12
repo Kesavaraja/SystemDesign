@@ -1,0 +1,131 @@
+---
+slug: reconciliation-pipelines
+journey: ledger
+part: 10
+title: ₹14L short at 4 AM — and the pipeline that reconciles what two systems disagree about
+chirpMoment: "Tuesday, 4:03 AM. Ledger's nightly reconciliation with Bank F reports a ₹14,02,850 discrepancy. Mrs. Banerjee's shop is one of the forty-two merchants on the list. The bank thinks a day ends at 23:59:59 Mumbai time. Ledger thinks it ends when the last journal entry for the day is committed."
+topic: change-data-capture
+topics:
+  - change-data-capture
+  - event-driven-architecture
+---
+
+**Tuesday, 4:03 AM.** Aditi's pager fired. The alert read:
+
+```
+reconciliation_bank_F: completed with discrepancy
+expected_match_rate: 99.95%
+actual_match_rate: 97.12%
+missing_amount: ₹14,02,850
+affected_merchants: 42
+```
+
+She got up. She made tea instead of coffee because it was four in the morning and her stomach would not forgive her for coffee. She sat at the kitchen table with the laptop and looked at the discrepancy report.
+
+Forty-two merchants. Ranging from ₹850 to ₹2,14,000 per merchant. All in the same direction: Bank F showed less money moved than Ledger did. Which meant, in principle, either Bank F had money that hadn't landed in the right accounts, or Ledger thought it had moved money that it hadn't.
+
+She scanned the list of merchants. Mrs. Banerjee's shop was number eleven.
+
+That was, Aditi thought, as if Mrs. Banerjee had tapped her on the shoulder at four in the morning.
+
+**4:38 AM.** Ravi was online. Aditi had not pinged him; he had seen his own pager and had made his own tea. He was already looking at the data.
+
+"Give me ten minutes," he wrote. "I want to look at something before we talk."
+
+At 4:48 AM he called.
+
+"It's a cutover problem," he said.
+
+"What."
+
+"Bank F defines a business day as 23:59:59 IST. They cut their statement at that instant. Any transaction that lands at Bank F's side after 23:59:59 goes into the next day's statement, even if we sent it to them at 23:58 and it was still in flight.
+
+"Ledger defines a business day as the set of events with `occurred_at` before midnight. Both definitions are reasonable. They disagree on the boundary.
+
+"For forty-two of our merchants, we sent payouts in the window between 23:55 and 23:59:59 Monday. Those payouts, from Ledger's view, are part of Monday. From Bank F's view, they arrived at 00:00:03 to 00:00:14 on Tuesday — because their processing took a few seconds — so they are part of Tuesday's statement.
+
+"Tuesday's statement doesn't exist yet. We're comparing Monday's Bank F statement against Monday's Ledger events. The boundary mismatch is the discrepancy."
+
+"So the money isn't missing."
+
+"No. It's just on the wrong side of midnight, from Bank F's perspective. When Tuesday's statement comes in tomorrow morning, those forty-two transactions will appear, and if our reconciliation is smart enough, they will match. If it isn't, we'll have *another* discrepancy tomorrow — the inverse one — and we'll chase our tail."
+
+Aditi exhaled. It was the particular kind of relief that came not from fixing a thing but from being told, with precision, what the thing was.
+
+"How do we make the reconciliation smart."
+
+"You build a reconciliation pipeline instead of a reconciliation script. That's a few hours of design. Let's start when the city is awake."
+
+**10:15 AM.** They were at Startup Oasis with chai and a long whiteboard that Ravi had started to fill. He was explaining the shape of the problem by distinguishing two things that Aditi had been treating as one.
+
+"A reconciliation *check*," he said, writing on the left, "is a diff. For a given time window, enumerate transactions on both sides, pair them by some matching key — amount plus merchant plus approximate timestamp, usually — and report the unmatched ones."
+
+"That's what we do."
+
+"Yes. It is insufficient. A reconciliation *pipeline*," he wrote on the right, "is an ongoing process that continuously consumes events from both sides, maintains a state machine for each expected match, and resolves matches over time — because real-world events don't line up on a single instant.
+
+"The state machine for one transaction looks like this: we sent a payout at 23:58. We expect to see it on Bank F's statement within some window — say, twenty-four hours. The state starts `pending_match`. When Bank F's statement arrives and we see the match, the state transitions to `matched`. If after twenty-four hours there is no match, the state transitions to `unmatched` and a human is paged. If after seventy-two hours it is still unmatched, it becomes `investigation`.
+
+"The daily report doesn't say *these forty-two are missing*. It says *these forty-two are in pending_match, which is normal for payouts sent after 23:55, and will resolve in the next statement window.* Only truly unmatched items are on the escalation list."
+
+"So the pipeline absorbs the clock skew."
+
+"It absorbs the clock skew, the partial-day cutover, retry races, every real-world ambiguity about *when did this actually happen on their side*. And it maintains the state in a durable store so that the state machine survives restarts."
+
+**12:40 PM.** They designed the pipeline. The inputs were two event streams: one from Ledger's own CDC feed (every state change in the event log, published to Kafka via the outbox from Part 8), and one from each bank's statement feed (nightly file drop in most cases; realtime webhook for a few progressive banks). Both streams fed a reconciliation worker that consumed events and maintained a `reconciliation_state` table.
+
+Each row in `reconciliation_state` represented one expected match. Columns: our_event_id, bank, bank_statement_id (nullable until matched), amount, merchant_id, expected_match_window, current_state, state_updated_at, notes.
+
+When Ledger's CDC emitted a payout event, the worker inserted a row with state `pending_match`.
+
+When a bank statement arrived with a line item, the worker looked for a matching row (amount + merchant within a window) in `pending_match`. If found, transitioned to `matched`. If not found, inserted a reverse row (bank_event waiting for ledger_event) — because sometimes the bank's event arrives before Ledger's, due to webhook ordering.
+
+Hourly, a timeout worker swept for rows in `pending_match` whose `expected_match_window` had passed and transitioned them to `unmatched`.
+
+Daily at 6 AM, a reporter aggregated the state counts and produced two outputs: a summary email (*all green*, or *N unmatched items, see details*) and a dashboard that showed per-bank match rates over time.
+
+**5:40 PM.** They shipped the first version that evening. The old reconciliation script — the one that had paged Aditi at 4 AM — was turned off. The pipeline was turned on. By Wednesday morning, the forty-two in-flight transactions from Monday had matched against Tuesday's statement and moved to `matched`. The pipeline reported: *100% match rate for Monday, with 42 items that crossed the midnight boundary and matched within 12 hours.* No pager fired.
+
+Mrs. Banerjee's payout — the one that had been number eleven on the list — showed up in her bank account on Tuesday morning, ₹18,400 for a wedding order to a buyer in Vashi. Aditi, on a routine support call that afternoon, mentioned it in passing.
+
+"Mrs. Banerjee, your Monday payout arrived at Bank F on Tuesday morning at 00:00:08 — eight seconds after midnight. In our system it is still a Monday payout. In the bank's system it is a Tuesday deposit. The number lands in the same account; the only question is which day it counts on."
+
+"Is there an issue?"
+
+"There was almost an issue this morning. We built a tool, overnight, that handles the boundary correctly from now on."
+
+"You built a tool."
+
+"Yes. We built a tool."
+
+"Aditi, every time I am worried about something, you have already built a tool."
+
+Aditi did not have a response to this. She felt, for a moment, the weight of what they had built together over the twenty-six months since the sari shop stool and the small glass of water. She said thank you and ended the call.
+
+**8:30 PM.** She and Ravi were sitting on the terrace of Startup Oasis with chai. The air was cool. The FC Road traffic was thin at this hour.
+
+"Pipelines are different from scripts," Ravi said. "A script runs once and either succeeds or fails. A pipeline is a living thing that reflects the world over time. For anything where the real-world event stream is continuous and not aligned to our clock, you want a pipeline."
+
+"The event log is a pipeline too. The outbox is a pipeline. CQRS is a pipeline."
+
+"Yes. We built them without naming them. The reconciliation is the one that forced the name."
+
+Aditi thought about it. The things she now understood:
+
+- Reconciliation was a continuous state-matching problem, not a daily diff.
+- Real-world events do not align to any clock a single system controls. Pipelines absorb the misalignment.
+- Durable state for each expected match let the pipeline survive restarts, late arrivals, and ambiguous windows.
+- The output was not *is everything okay today*; it was *where are we in the process of finding out whether everything is okay today*, and that was a more honest answer.
+- The pattern generalized. Any cross-system invariant — *all our payouts arrive at the right bank* — was a reconciliation pipeline waiting to be written.
+
+She wrote in her notebook: *when two systems describe the same reality, a pipeline is what lets them disagree in bounded ways.*
+
+She did not know, as she wrote it, that in six months a SOC 2 Type II auditor would spend four days inside Ledger's codebase, documentation, and operations; and that during those four days the auditor would ask forty-seven specific questions, each of which would have an answer in the event log, the outbox, the reconciliation pipeline, or Ravi's paper notebook; and that for one question — *how do you prove the event log has never been modified* — Aditi would have to add a piece of machinery she did not yet have, and the audit would hinge on whether she could add it before Friday.
+
+## The topics that fixed this
+
+- **[Change data capture](/topic/change-data-capture)** — the event stream from both sides is the primitive; the pipeline processes it.
+- **[Change data capture](/topic/change-data-capture)** — how Ledger's event log flows into the reconciliation pipeline continuously.
+- **[Event-driven architecture](/topic/event-driven-architecture)** — the shape that makes cross-system reconciliation tractable in the first place.
+
+**What broke next**: SOC 2 Type II. Four days of an auditor in the codebase. Forty-seven questions. The one that nearly stopped the audit: *prove the event log has never been modified*, and Aditi had five days to build the mechanism.

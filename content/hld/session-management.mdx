@@ -1,0 +1,148 @@
+---
+slug: session-management
+title: Session Management
+level: HLD
+difficulty: Beginner
+tags: [auth, state, scaling]
+prerequisites: [load-balancing]
+summary: Where you keep user session state determines how you scale, how you fail over, and how you log out. Three patterns; each has a specific failure mode.
+nextLevel:
+  - oauth-and-jwt
+  - caching-strategies
+---
+
+## The three patterns
+
+### 1. Sticky sessions (server-side, local)
+
+Each user is routed to the same server for the duration of the session. Session data lives in local memory on that server.
+
+- **Pros**: fastest. No external lookup. No serialization.
+- **Cons**: server crash = session lost. Deployments require draining. Scaling out means half the users land on new servers with no session.
+- **Fits**: legacy apps. Low-stakes sessions where loss is tolerable.
+
+### 2. Server-side session store (centralized)
+
+Session data in Redis / Memcached / database, keyed by a session ID (cookie). Any server can serve any user.
+
+```
+Browser → cookie: session_id=abc123 → any app server → Redis GET "session:abc123"
+                                                                      │
+                                                                      ▼
+                                                              { user: 42, cart: [...] }
+```
+
+- **Pros**: stateless app servers. Horizontal scale is trivial. Logout = delete the key. Full revocation.
+- **Cons**: Redis is on the hot path for every request. Session store availability = system availability.
+- **Fits**: most modern web apps.
+
+### 3. Client-side tokens (stateless)
+
+No session store. All state packed into a signed token (JWT) sent with each request. See [OAuth and JWT](/topic/oauth-and-jwt).
+
+- **Pros**: no server state. Scales without session infrastructure.
+- **Cons**: logout is hard (token valid until expiry). Token size grows with claims. Revocation = extra infrastructure.
+- **Fits**: APIs, mobile apps, service-to-service.
+
+## Comparison table
+
+| | Sticky | Server-side store | JWT |
+|---|---|---|---|
+| App server state | Full session | None | None |
+| Scales horizontally | Poorly | ✅ | ✅ |
+| Logout cost | Local delete | Store delete | Must wait or add revocation layer |
+| Failover | Loses session | Clean | Clean |
+| Per-request cost | 0 | 1 store read | Signature verification |
+| Session size limit | RAM | Store policy | Cookie/header size (~4KB) |
+
+## What goes in a session
+
+- **User identity** (user_id, logged-in-as, impersonation chain).
+- **Permissions** (roles, scopes — but careful: these should refresh, not cache).
+- **CSRF token**.
+- **Last-activity timestamp** (for idle timeout).
+- **Device info** (user-agent hash — detect session hijack).
+
+What *doesn't*: user preferences (live in DB, not session), shopping cart (deserves its own storage), draft content (save often, use durable storage).
+
+## Cookie configuration (critical)
+
+```
+Set-Cookie: session=abc123;
+            HttpOnly;         ← JavaScript can't read it (XSS mitigation)
+            Secure;           ← HTTPS only
+            SameSite=Lax;     ← CSRF mitigation (or Strict)
+            Path=/;
+            Max-Age=3600
+```
+
+- **HttpOnly**: non-negotiable. Blocks XSS from stealing the cookie.
+- **Secure**: non-negotiable. HTTPS only.
+- **SameSite**: Lax (default modern browsers) blocks cross-origin POSTs. Strict blocks all cross-origin. Pick based on OAuth needs.
+- **Max-Age**: short (1h) + refresh on activity, or long with sliding expiration.
+
+## Sliding vs fixed expiration
+
+- **Fixed**: session expires at a set time regardless of activity. User logged out at 5pm no matter what.
+- **Sliding**: expiry extended on each request. Active users stay logged in; idle users logged out after N minutes.
+- **Hybrid**: sliding within a hard cap (max 24h active session even if continuously used).
+
+Most consumer apps: sliding with a 30-day cap + "stay logged in" option for longer.
+
+## Multi-device sessions
+
+User logs in on phone, laptop, iPad. Three sessions, same user. Design decisions:
+
+- **Shared session ID**: all devices use one session. Logout anywhere = logout everywhere. Rare in practice (confusing UX).
+- **Per-device session**: each device has its own session. Logout one = that device only.
+- **Session list**: user sees "active devices"; can revoke individually.
+
+Modern default: per-device sessions, with a "log out all devices" UI for security.
+
+## Session revocation — the hard problem
+
+- **Server-side store**: `DEL session:abc123`. Instant.
+- **JWT**: options are bad:
+  - Short expiry (5-15 min) + refresh token → compromised token is bad until expiry.
+  - Deny-list in Redis for revoked token IDs → effectively a server-side store. Why did we JWT?
+  - Blacklist by `iat` timestamp → coarse (revokes all tokens issued before time T).
+
+If you need instant revocation, server-side store wins. If you need stateless scale, accept 15-minute revocation lag.
+
+## Scaling the session store
+
+A server-side store at 1M users, 10 req/sec each = 10M ops/sec on Redis. Options:
+- **Shard by session ID.** Linear scaling. Consistent hash across Redis cluster.
+- **Local cache** at the app server for the current request's session. 1 fetch per request instead of 10.
+- **Replicated reads** — multi-reader Redis, single writer.
+- **Short TTL** so session store doesn't accumulate inactive sessions forever.
+
+## Failures
+
+- **Session store down**: every request fails auth. Hot dependency. Mitigation: short local cache of recent session reads at app servers (30s TTL).
+- **Session hijack**: stolen cookie. Mitigation: tie session to IP + user-agent (fragile) or periodic re-auth for sensitive actions.
+- **Session fixation**: attacker forces a known session ID on a user. Mitigation: regenerate session ID on login.
+- **Cookie exfiltration**: XSS steals the cookie. Mitigation: HttpOnly + Secure. (JWT in localStorage has the same problem without HttpOnly protection.)
+
+<ProsCons
+  pros={[
+    "Server-side store is the modern default for web apps — stateless servers, full revocation, simple.",
+    "JWT eliminates the session store for APIs where instant revocation isn't required.",
+    "Sliding expiration gives good UX for active users without unlimited session lifetime.",
+    "Per-device sessions are what users expect.",
+  ]}
+  cons={[
+    "Session store is on every request — availability tax.",
+    "Sticky sessions break scaling and failover; still common in legacy systems.",
+    "JWT revocation is fundamentally hard; the design choice is 'fast revocation' vs 'stateless.'",
+    "Cookie config bugs (missing HttpOnly, wrong SameSite) are the top session-security issue.",
+  ]}
+  realWorld="Google and most large consumer sites use a server-side session store (hidden behind their auth service). AWS Cognito and Firebase Auth are managed implementations. Netflix and most API-first services use JWT with short expiries + refresh tokens. The 2017 OWASP session-management cheat sheet is still the reference for cookie attributes and session hygiene."
+/>
+
+## Interview pitfalls
+
+- Sticky sessions in a modern design. Interviewer wonders if you've deployed anything in the last decade.
+- Not addressing revocation. Logout must mean something.
+- Cookie without HttpOnly. XSS now has your session.
+- 100% JWT because 'stateless is cool.' For logout-sensitive apps (banking, enterprise), server-side is still the right call.

@@ -1,0 +1,83 @@
+---
+slug: bulkhead-isolation
+title: Bulkhead Isolation
+level: HLD
+difficulty: Intermediate
+tags: [resilience, isolation, concurrency]
+prerequisites: [load-balancing]
+summary: Partition resources so one failure can't drain them all. The naval ship metaphor — one flooded compartment doesn't sink the vessel.
+nextLevel:
+  - circuit-breaker
+  - rate-limiter-token-bucket
+---
+
+## The metaphor
+
+A ship's hull is divided into watertight compartments. Hit an iceberg, one compartment floods, the ship still floats. Don't divide it, one hole and the whole ship goes down. Bulkhead isolation is the same idea for shared resources — threads, connections, memory.
+
+## The failure mode it prevents
+
+Your service has 200 worker threads. It calls three downstream APIs: `payments`, `search`, `recommendations`. `recommendations` starts timing out at 30s per call. Soon all 200 threads are blocked on `recommendations`. Now `payments` calls can't be served — the whole service is dead because one minor dependency slowed down.
+
+The bulkhead: give `recommendations` its own pool of (say) 20 threads. When all 20 are blocked, further calls to `recommendations` fail immediately. The other 180 threads are untouched. Payments keeps working.
+
+## Three places to bulkhead
+
+**Thread pools.** One pool per dependency, or per criticality class (`critical`, `normal`, `optional`). Hystrix popularized this.
+
+**Semaphore counters.** Cheaper than threads — just a counter of "max concurrent calls to B." Doesn't give you a separate OS thread per call, but caps concurrency. Preferred for async/non-blocking code.
+
+**Connection pools.** Separate DB connection pool per use-case. Your read-heavy dashboard queries don't exhaust the pool your payment writes need.
+
+```
+          ┌─────────┐
+request ──┤ Service ├── payments-pool  (50 permits) ── Payments
+          │         ├── search-pool    (30 permits) ── Search
+          │         └── recs-pool      (20 permits) ── Recs
+          └─────────┘
+```
+
+When `recs-pool` is at 20, further calls to recs reject immediately — but `payments-pool` is untouched.
+
+## Sizing the compartments
+
+Little's Law: `L = λ × W` (concurrency = throughput × latency). If payments does 100 req/s at 50ms, the pool needs `100 × 0.05 = 5` permits at steady state. Size to ~2× steady-state for burst headroom, not more. Oversized pools defeat the point — the whole fleet can still flood.
+
+Signal that a bulkhead is **too small**: frequent rejections during healthy traffic. **Too large**: a slow dependency can still exhaust it before the breaker trips.
+
+## Bulkhead vs circuit breaker vs rate limiter
+
+| | What it limits | Who it protects | When it fires |
+|---|---|---|---|
+| **Rate limiter** | Incoming request rate | Service from overload | `requests/sec > limit` |
+| **Bulkhead** | Concurrent in-flight calls | Service from exhaustion | `in-flight >= permits` |
+| **Circuit breaker** | Calls to a failing dependency | Caller from cascade | `failure rate > threshold` |
+
+Real production code wraps calls in all three. Each catches a different failure mode.
+
+## Process-level bulkheads
+
+The strongest bulkhead is a separate process. The payment service is its own K8s deployment, its own node pool, its own DB connection pool, its own alerting rotation. A memory leak in recommendations cannot evict payments pods. This is how microservices give you isolation — but only when the pods are physically separated (anti-affinity, taints, PDBs).
+
+<ProsCons
+  pros={[
+    "Localizes the damage — one dependency failing doesn't take out the whole service.",
+    "Composes with retries and breakers; each handles a different layer.",
+    "Sizing per dependency forces an explicit capacity model, which improves understanding.",
+    "Simple to implement — a semaphore and an acceptance check.",
+  ]}
+  cons={[
+    "Rejections under load are visible to users; the alternative (drop everything) is worse but the feeling of 'my request was rejected while the service was up' is confusing.",
+    "Sizing is empirical; wrong sizes either reject prematurely or fail to isolate.",
+    "Over-partitioning wastes resources — every pool needs headroom.",
+    "Only helps for isolation between dependencies; a buggy codepath that exhausts memory ignores bulkheads entirely.",
+  ]}
+  realWorld="Amazon Retail's service mesh enforces per-dependency concurrency limits as a first-class contract — team X's call to team Y's service has an explicit permit count negotiated in advance. Netflix runs each microservice in its own JVM with Hystrix pools (now resilience4j) per downstream. The 2018 AWS re:Invent talk on 'microservices at scale' leads with: 'If you take one thing from this talk, bulkhead your downstream calls.'"
+/>
+
+## Interview pitfalls
+
+- Confusing bulkhead with rate limiter. Bulkhead counts *in-flight*, rate limiter counts *arrivals-per-second*. Both matter; they're different.
+- Making the per-dependency pool too large. If each of 10 dependencies has a 100-thread pool, you've just un-isolated them — there aren't 1000 threads available.
+- Forgetting async. In non-blocking code, "threads" aren't the right unit — use a semaphore counter instead.
+- Not naming the policy on rejection: fail fast? Shed? Queue briefly? Each one has caller UX implications.

@@ -1,0 +1,112 @@
+---
+slug: event-sourcing
+journey: ledger
+part: 6
+title: The audit from Bank D — and the day Aditi stopped storing state and started storing facts
+chirpMoment: "Wednesday, 11:14 AM. Bank D requests five years of state history for every merchant account. Ledger has nineteen months of journal entries, but no record of why any of them happened. Ravi Desai joins that Friday with a paper notebook and a different way of thinking."
+topic: event-sourcing
+topics:
+  - event-sourcing
+  - isolation-levels
+  - write-ahead-log
+---
+
+**Wednesday, 11:14 AM.** The email from Bank D's onboarding compliance officer — a woman named Priya Varadarajan, who Aditi had already spoken to three times and whom Felix had already met for lunch — arrived with the subject line *Onboarding Document Request: Historical State Attestation*. Aditi read it twice standing at her desk.
+
+The request was precise. For every merchant account onboarded to Ledger, for every month from Ledger's inception, Bank D wanted to see: (1) the account's balance at month-end, (2) every state change the account had undergone during the month, (3) the triggering event for each change, and (4) the identity of the system or person that initiated it. The time window was *inception to present*. Ledger had been operating for nineteen months. Bank D's request covered every one of them.
+
+Aditi had the journal entries. She had been diligent about the journal entries since the day Felix drew the two columns on the yellow pad. She could compute, by summing journal lines, every account's balance at any instant. The first requirement was fine.
+
+The second requirement was the one that stopped her. *Every state change.* The journal entries recorded the money movements — the debits and credits. But a merchant account had other state changes too. A limit increase, from ₹50,000/month to ₹500,000/month. A KYC status change, from `pending` to `verified`. A risk score re-computed. A dispute opened. Each of those had happened in the operational database as a row UPDATE, which had overwritten the previous value. Ledger had no record of the previous value. It had no record of when the change had happened. It had no record of *why.*
+
+Aditi walked into the small meeting room at Startup Oasis and shut the door. She called Felix.
+
+"Bank D wants a history we don't have."
+
+"I know. Priya forwarded me the request yesterday."
+
+"Why didn't you tell me yesterday."
+
+"Because I wanted you to read it first and understand the shape of what's missing before I told you what I think we should do."
+
+**12:02 PM.** Felix came into the meeting room with a chai in one hand and, surprisingly, another person in the other — a man of maybe thirty-five, with a close-cropped beard, round glasses, and a canvas satchel from which protruded, Aditi noticed, the spine of a bound paper notebook.
+
+"Aditi. This is Ravi Desai. He is our new SRE lead. He starts Friday."
+
+"Hello."
+
+"Hello, Aditi. Felix said you were about to have a bad day and I should come early."
+
+Ravi, it would turn out, had spent nine years at an interbank clearing system and was, among other things, the person who had once personally debugged a two-rupee discrepancy that had surfaced seventeen weeks after the event by walking the WAL backward across three systems. He kept, in the satchel, a notebook that was a mix of hand-drawn state machines, printed Postgres plan outputs, and incident timelines with specific timestamps, and he was going to teach Aditi a word that she would later put on the same wall as the trial-balance note.
+
+"The word," Ravi said, "is *event sourcing*. You do not store the current state of a thing. You store the *events* that caused its current state to be what it is. The current state is a projection — a fold over the events."
+
+Aditi looked at him.
+
+"We already do that," she said, slowly, "for money. The journal entries are the events. The balance is the projection."
+
+"Yes. But you do it only for money. For everything else — limits, KYC, risk scores — you store the latest state in a row. Every UPDATE throws away the prior state. Which means you can answer *what is the state now* but you cannot answer *what was the state on March 14 at 11:47 AM.* You cannot answer *why did the state change.* You cannot answer *who caused the change.* Bank D wants all three. You have to stop thinking in rows and start thinking in events."
+
+He took her whiteboard marker.
+
+**12:40 PM.** He drew a diagram. One table: `event_log`. Columns: `id` (monotonic sequence), `aggregate_type` (e.g. `merchant_account`), `aggregate_id` (the merchant ID), `event_type` (e.g. `limit_increased`, `kyc_verified`), `event_data` (JSONB — the payload, with the before and after), `caused_by` (the user, system, or saga that triggered it), `occurred_at` (timestamp with timezone), `correlation_id` (a UUID that tied together events caused by the same business request). One table. Append-only. Never update. Never delete.
+
+"Every state change in the system," he said, "writes an event to this table. The event is the truth. Rows in operational tables like `merchant_account` are projections — derived data — that we can rebuild at any time by replaying the events in order."
+
+"That means our current `merchant_account` table becomes a materialized view of the event log."
+
+"Yes."
+
+"And if we want the state as of some past timestamp, we replay the events up to that timestamp, and we have it."
+
+"Yes. Bank D's request becomes a query."
+
+"And new state changes — like a new feature — just emit new event types. The event log doesn't change shape. We never have to migrate it."
+
+"Yes. The only migration you ever do is on the *projection*. The event log is the invariant."
+
+**3:18 PM.** They designed the migration. Aditi would, over the next two weeks, go through every table in Ledger that held stateful data and (a) backfill an initial event for every row — `merchant_account_created`, `kyc_status_set`, `limit_initialized` — reconstructed as best they could from database timestamps and audit logs, (b) wrap every code path that wrote to those tables to also write an event, (c) eventually make the event the primary write and the table the secondary.
+
+"How long will Bank D wait?" Ravi asked.
+
+Aditi re-read Priya Varadarajan's email. "She said six weeks."
+
+"Fine. We can do the event log in a week. The backfill for the historical period is the hard part."
+
+"We can be approximate for the historical period, as long as we're exact going forward."
+
+"Yes. We write a report that says: *For the period Jan 2023 to present, these events are reconstructed from best-available sources and are not authoritative. For the period Nov 2024 onward, every event is committed with full fidelity and is authoritative.* And we date it."
+
+Felix nodded. "That is the audit-grade answer."
+
+**Friday, 9 AM.** Ravi arrived with the satchel. He unpacked the paper notebook, a laptop, and a small wooden stand that he used to prop the notebook upright while he typed. He had, Aditi noticed, a specific pen — a Lamy Safari with a fine nib, the barrel scuffed at the clip — which he placed to the right of the notebook. Aditi had, she realized, hired a man with a system.
+
+By Friday afternoon they had the event log table deployed, the wrapper functions written, and the first new event committed: `merchant_account.limit_increased` for a jewelry merchant in Surat, from ₹2L/month to ₹5L/month, caused_by `operator:aditi@ledger.in`, correlation_id a fresh UUID, event_data with the before-and-after limits and the reason text Aditi had typed into the admin panel.
+
+Ravi watched the row appear in the table. He made a small, satisfied noise.
+
+"This," he said, "is now the truth."
+
+**7:40 PM.** Aditi walked home along FC Road in the dusk. She was thinking about the shape of what had changed. Nineteen months ago, she had written `CREATE TABLE merchant` with four columns, and she had treated the row as the state of the merchant. Today, the merchant was no longer a row. The merchant was a stream of events, and the row was a shortcut — a cached projection — that existed only because it was faster to read than the stream.
+
+The things she now understood:
+
+- State was a projection. Events were the truth.
+- Any projection could be rebuilt from the events. New projections could be added for new purposes without touching the event log.
+- Audit became free. Every change had its cause, its actor, its timestamp, its correlation.
+- The event log had to be append-only, and the application code had to enforce this because the database could not — not without triggers that would, as Ravi noted, be harder to maintain than the convention.
+- Projections could lag. A limit change wouldn't instantly be reflected in a report; it would be reflected after the projection worker caught up. That was a new kind of latency the system had not had before.
+
+She wrote in her notebook: *when the state is the sum of what has happened, the system learns to remember.*
+
+She underlined *remember.* Because she was beginning to see that an auditable system was one that remembered its own becoming, not just its own being.
+
+She did not know, as she wrote it, that the projection lag would, within six weeks, cause a report of merchant balances to disagree with the live dashboard by ₹2.3L, and that the problem would not be in the event log — which was correct — but in the fact that reads and writes needed to be separated into two different models with two different access patterns, and that the word for what was coming was *CQRS*, and she was not going to like it.
+
+## The topics that fixed this
+
+- **[Event sourcing](/topic/event-sourcing)** — storing facts instead of state; projections as derived views of an append-only event log.
+- **[Isolation levels](/topic/isolation-levels)** — the same pattern Ledger already used for money, generalized to every piece of state.
+- **[Write-ahead log](/topic/write-ahead-log)** — the Postgres primitive that gave Ravi the mental model for *every change is a durable, ordered, append-only record.*
+
+**What broke next**: a report queried off the live merchant table disagreed with the event log by ₹2.3L, and the question became *which model should reads use, and which should writes use, and why should they ever be the same model.*

@@ -1,0 +1,47 @@
+---
+slug: aws-s3-february-2017
+title: AWS S3 February 2017 — a typo that broke the web
+date: 2017-02-28
+company: AWS
+impact: 4 hours of S3 US-East-1 outage. Half the SaaS web affected — Trello, Slack status, Quora, IFTTT, GitHub pages, Medium, and much more. Even AWS Status Dashboard was down because it ran on S3.
+summary: An engineer running a routine capacity reduction command typed the wrong parameter. Instead of taking a few servers out of service, the command removed a critical subsystem. Recovery took hours because the affected subsystem hadn't been fully restarted in years and startup was slow.
+preventedBy:
+  - rate-limiter-token-bucket
+  - outbox-pattern
+tags: [human-error, blast-radius, startup-time]
+---
+
+## What happened
+
+An S3 engineer was debugging a slow billing system. The playbook called for removing a small number of index subsystem servers from service. The command had a typo. Instead of removing a few servers, it removed *many* — enough that the S3 index subsystem for the US-East-1 region lost quorum.
+
+Without the index subsystem, S3 couldn't locate objects. Reads failed. Writes failed. Every service that depended on S3 (half the web) started failing.
+
+The index subsystem could be restarted — but it hadn't been fully restarted in several years. The startup process was slow and had to rebuild in-memory state from disk. The rebuild took hours.
+
+## Why it broke
+
+1. **A single command had unbounded blast radius.** There was no rate limit or confirmation step for "remove many servers from a critical subsystem."
+2. **The startup path was untested.** Full restarts hadn't happened in years. The code paths used only during cold start had regressed invisibly.
+3. **The failure domain was the whole region.** US-East-1 S3 had no sub-region isolation for the index subsystem.
+4. **Dependency chains were not well-understood.** AWS's own status page used S3 to render.
+
+## What would have prevented it
+
+- **Per-operation rate limits** on destructive commands. See [token bucket rate limiter](/topic/rate-limiter-token-bucket) — the same math that protects an API from abuse protects a control plane from a typo. "You cannot remove more than N servers per minute."
+- **Confirmation for large blast radius.** Any single command that would affect > X% of capacity should require a second human.
+- **Game days / chaos engineering.** Periodically restart subsystems from cold to prove the restart path works.
+- **Cellular architecture.** Split a region's control plane into independent cells. A failure in one cell doesn't cascade.
+- **Independent status infrastructure.** The system that tells users about an outage must not depend on the outaged system.
+
+## The interview lesson
+
+Human-error-induced outages are usually blamed on the human. They shouldn't be. If a single typed command can take down 25% of the web, that's a design failure. The question to ask in any design review:
+
+*What is the maximum damage a single mistaken command can do, and does that match our risk tolerance?*
+
+Rate-limit the control plane the same way you rate-limit the data plane. The same patterns apply:
+1. Per-operator limits (tokens per hour of destructive ops).
+2. Circuit breakers (if the result of a command would exceed some threshold, require explicit override).
+3. Cellular blast radius (never let one command affect more than one cell).
+4. Independent recovery paths (status page, alerting, auth all survive the failure of the primary system).

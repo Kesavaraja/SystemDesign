@@ -1,0 +1,29 @@
+---
+slug: cdn-cache-size
+title: CDN edge cache sizing
+prompt: You run a CDN for a video platform. 1M unique videos, average size 500 MB (pre-transcoded, you store 3 bitrates). Peak traffic concentrates on the top 5% of videos. Estimate storage per edge PoP to serve the top 5% from cache, and total bandwidth if a PoP serves 100k concurrent viewers at 3 Mbps average.
+expectedRange: Storage 70-100 TB per PoP, bandwidth 300 Gbps per PoP
+category: storage+networking
+hints:
+  - 3 bitrate variants means 3× the per-video storage.
+  - Concurrent × bitrate = aggregate bandwidth. Watch units — Mbps not Gbps.
+---
+
+## Reference working
+
+**Storage per PoP (top 5%)**
+
+- Hot videos: 1M × 5% = 50k videos
+- Size per video (3 bitrates): 500 MB × 3 = **1.5 GB per video**
+- Hot-tier storage: 50k × 1.5 GB = **~75 TB**
+
+**Bandwidth per PoP**
+
+- Concurrent viewers: 100k × 3 Mbps = 300,000 Mbps = **300 Gbps**
+
+## What strong answers add
+
+- Note that 300 Gbps at a single PoP is large — real CDNs have many smaller PoPs.
+- Mention tiered caching: edge → regional → origin. Only cache misses walk up the chain.
+- Call out that live streams multiply the write load on the cache (short TTL, constantly refreshed).
+- For a planet-scale video platform, multiply storage by the number of PoPs (~100), total ~7.5 PB in hot cache globally.

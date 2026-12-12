@@ -1,0 +1,44 @@
+---
+slug: chirp
+title: Chirp — from a laptop to 50M events a day
+subtitle: One developer, one microblogging product, three years. Every scaling wall mapped to the pattern that broke through it.
+hero: A Twitter-shaped MVP that outgrew every stage of its own architecture.
+product: Chirp (a Twitter-style microblog)
+duration: 3 years
+finalScale: 50M events/day · 4M DAU · 12 engineers
+topicsUsed:
+  - cdn-architecture
+  - caching-strategies
+  - secondary-indexes
+  - fan-out-write-vs-read
+  - hot-key-mitigation
+  - cache-stampede
+  - circuit-breaker
+  - bulkhead-isolation
+  - retry-patterns
+  - observability-golden-signals
+  - sharding-strategies
+  - zero-downtime-migrations
+  - real-time-delivery-patterns
+  - websockets-at-scale
+  - consistent-hashing
+  - multi-tenancy
+  - secrets-management
+  - backups-and-dr
+  - multi-region-active-active
+  - crdts
+  - consistency-models
+  - event-driven-architecture
+  - message-broker-comparison
+  - outbox-pattern
+  - idempotent-consumer
+tags: [social, scaling, multi-region]
+---
+
+> "Chirp isn't real. The story is a composite of the scaling arcs you've seen at Twitter, Instagram, Discord, Slack — stitched together so you can watch one product hit every wall in order. Each part is one pattern you can name afterward: the moment it was forced, what changed, what it cost."
+
+Maya started Chirp alone on a Saturday — a short-post microblog she wanted to use. Three years later, Chirp is twelve engineers, three regions, and 50M events a day.
+
+Along the way, every pattern on this site showed up in a specific moment. A viral hashtag made hot keys non-optional. A notification bug at 1 AM made circuit breakers non-optional. A Fortune 500 contract made multi-tenancy non-optional.
+
+Each part below is one of those moments: the specific thing that broke, and the one pattern that fixed it. Read them in order to watch the architecture grow; jump around to find the moment that mirrors something you're facing today.

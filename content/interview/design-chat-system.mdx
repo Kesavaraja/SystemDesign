@@ -1,0 +1,77 @@
+---
+slug: design-chat-system
+title: Design a real-time chat system
+prompt: Design a chat app like WhatsApp. 1-on-1 and group chats up to 1000 members, delivery receipts, read receipts, offline delivery, end-to-end encryption optional but call out where it fits.
+summary: Websockets for presence and delivery, persistent store for history. Where messages live when the recipient is offline is the whole design.
+references:
+  - event-driven-architecture
+  - sync-vs-async-communication
+rubric:
+  - Named the transport (websockets, long poll fallback) and why.
+  - Separated connection state from message store.
+  - Explained offline delivery queue and how it drains on reconnect.
+  - Addressed group chat fan-out and large-group pitfalls.
+  - Discussed ordering guarantees (per-chat, not global).
+---
+
+## The architecture, in three layers
+
+1. **Connection layer.** A fleet of stateful servers holding websocket connections. Each connection is pinned to one server. A service registry (Consul, DynamoDB, or Redis) maps `user_id → connection_server`.
+2. **Messaging layer.** Stateless services that accept outbound messages and route them: look up the recipient's connection server, forward over internal RPC.
+3. **Persistence layer.** Message store (per-chat, ordered). Offline-delivery queue.
+
+## Send flow (sender online, recipient online)
+
+1. Client sends `{chat_id, content, client_message_id}` over websocket.
+2. Edge server assigns a monotonic `server_seq` within the chat (using Redis `INCR chat:{id}:seq` or a per-chat partition leader).
+3. Message is persisted to the message store (partitioned by `chat_id`).
+4. Message is published to the delivery queue.
+5. Delivery worker looks up recipient's connection server, forwards; or, if offline, keeps it in the offline queue.
+6. Sender gets `ack` with `server_message_id` and `server_seq`.
+
+## Offline delivery
+
+Each user has an offline queue (Redis list or DynamoDB rows). On connect:
+1. Server authenticates, loads last-seen `server_seq` per chat.
+2. Streams every message with `seq > last_seen` from the message store.
+3. Drains the offline queue in order.
+4. Client ACKs; server advances `last_seen`.
+
+Simpler alternative: no offline queue, just a `last_seen_seq` per user per chat. On reconnect, fetch from the message store. Scales better.
+
+## Group chat fan-out
+
+For a 1000-member group, each message fans out to up to 1000 recipients. Options:
+
+- **Fan-out at write:** copy message into each recipient's offline store. Cheap on read, expensive on write.
+- **Fan-out at read:** store one copy per chat, each user tracks `last_seen_seq`. Cheap on write, read does the merge.
+
+Fan-out at read scales further. The write is just `INSERT INTO messages`. The read is `SELECT WHERE chat_id = ? AND seq > last_seen`. Group size doesn't matter for write cost.
+
+## Ordering
+
+- **Per-chat:** strict, via `server_seq`. Required.
+- **Across chats:** best-effort by timestamp. Clients sort their inbox themselves.
+- **Across devices:** same user on two devices sees the same per-chat order.
+
+## Delivery receipts
+
+- **Sent** (✓): sender's edge server accepted it.
+- **Delivered** (✓✓): recipient's connection ACKed receipt.
+- **Read** (✓✓ blue): recipient's client reported `read_up_to_seq`.
+
+Each state transition is just another message in the opposite direction, with the same delivery semantics. Keep them as first-class events, not sidechannels.
+
+## End-to-end encryption
+
+If optional but discussed:
+- Client generates keypair. Public key uploaded, private key stays on device.
+- Group messages use a shared symmetric key wrapped with each member's public key. Membership changes rotate the key.
+- Server sees ciphertext only, metadata plaintext. Changes the design most on key distribution and on server-side features that require content access (search, abuse detection, backups).
+
+## What I'd flag
+
+- **Connection server failover** — on crash, 10k connections reconnect. Prewarm capacity.
+- **Thundering herd on reconnect** — jittered backoff.
+- **Push notifications** for truly offline devices — a separate pipe (APNs, FCM), triggered by the delivery worker.
+- **Media** — don't push media over websockets. Upload to object storage, send a signed URL.

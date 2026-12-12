@@ -1,0 +1,111 @@
+---
+slug: fallacies-of-distributed-computing
+title: Fallacies of Distributed Computing
+level: SD
+difficulty: Beginner
+tags: [distributed, networking, mental-models]
+summary: Eight assumptions that every new distributed-systems engineer makes. Every one is wrong. The design bugs they produce are expensive.
+nextLevel:
+  - cap-theorem
+  - retry-patterns
+---
+
+## The eight fallacies
+
+Coined by Peter Deutsch and others at Sun Microsystems in 1994-1997. Still accurate.
+
+### 1. The network is reliable
+
+It isn't. Packet loss happens. Connections drop. Cables get unplugged. Routers reboot. Cloud providers have bad days.
+
+Design consequence: every network call will fail. Plan for retry, timeout, circuit breaker. See [retry patterns](/topic/retry-patterns).
+
+### 2. Latency is zero
+
+It isn't. Light has a speed limit. NYC-to-London is ~70ms one-way minimum, physical law. Cross-datacenter is 1-10ms. Same-rack is sub-millisecond.
+
+Design consequence: every API call costs latency. Batching 10 calls into 1 saves 9 × RTT. Co-locate services that talk often.
+
+### 3. Bandwidth is infinite
+
+It isn't. Your pipe has a limit. Peak traffic × years of growth will find it.
+
+Design consequence: compress payloads. Think in MB/s, not RPS. CDN what you can. Ship bytes close to users.
+
+### 4. The network is secure
+
+It isn't. Assume every link is eavesdropped. Assume authentication tokens leak. Assume insiders are threats.
+
+Design consequence: mTLS between services. [OAuth/JWT](/topic/oauth-and-jwt) with short expiry. Encrypt at rest. Zero-trust models.
+
+### 5. Topology doesn't change
+
+It does. Nodes come and go. Load balancers reshuffle. DNS points elsewhere. Your service's downstream gets migrated to a different cloud region without notice.
+
+Design consequence: service discovery, not hardcoded hosts. Retry on connection failure. Respect DNS TTLs.
+
+### 6. There is one administrator
+
+There isn't. Your service runs on infrastructure managed by other teams, other companies, other governments. Permissions change. Configs you depend on change.
+
+Design consequence: defensive coding across team boundaries. Clear APIs between ownership domains. Monitor for configuration drift.
+
+### 7. Transport cost is zero
+
+It isn't. Serialization, deserialization, TCP overhead, connection setup, TLS handshake — all cost CPU. Bandwidth costs money per byte.
+
+Design consequence: schema-on-the-wire that's compact (protobuf, not JSON for hot paths). Reuse connections. Measure the egress bill — it's often the second-biggest cloud line item.
+
+### 8. The network is homogeneous
+
+It isn't. Clients connect from 3G phones, satellite links, flaky WiFi, corporate proxies that mangle headers. Not all clients run your SDK; some run cURL from Bash on a Pi.
+
+Design consequence: HTTP/1.1 compatibility for the public internet. Idempotent operations. Chunked uploads for mobile. Protocol fallbacks (WebSocket → long-poll → polling).
+
+## Why these matter
+
+Each fallacy, when assumed true, produces a specific bug class:
+
+| Assumption | Bug produced |
+|---|---|
+| Reliable network | Lost writes, duplicated writes, phantom timeouts |
+| Zero latency | Sync calls that block UI threads, chatty APIs |
+| Infinite bandwidth | OOM from large responses, egress bill shock |
+| Secure network | Plaintext tokens, missing mTLS, leaky logs |
+| Static topology | Hardcoded hosts, DNS caching bugs, failover loops |
+| One admin | Configuration drift, permissions surprises |
+| Zero transport cost | High CPU on serialization hot paths |
+| Homogeneous network | 3G users bounce, corporate proxies 400 you |
+
+Every one shows up in post-mortems constantly.
+
+## In practice — how the fallacies interact
+
+A real outage is usually 2-3 fallacies at once:
+
+- "The network is reliable" (we didn't put retries) + "topology doesn't change" (we hardcoded a host) = during a routine infrastructure change, a service that lost one connection never recovered.
+- "Latency is zero" (we made N sequential calls) + "bandwidth is infinite" (we fetched the whole object every time) = p99 doubled during a quiet quarter because one caller was on 4G in a remote region.
+- "The network is secure" (we skipped TLS internally) + "one admin" (the networking team moved us to a new subnet) = tokens leaked to logs in another team's service.
+
+<ProsCons
+  pros={[
+    "A free checklist for design review — walk the eight fallacies, confirm each is handled.",
+    "Grounds abstract discussions in concrete failure modes.",
+    "Timeless — the list from 1994 is still accurate in 2026.",
+    "Easy to teach junior engineers; the bad instincts it prevents compound over a career.",
+  ]}
+  cons={[
+    "Just a list, not a methodology — doesn't tell you *how* to design for each.",
+    "Can be invoked lazily ('did you check the fallacies?' is not a design review).",
+    "Doesn't cover newer failure modes: BGP leaks, DNS floods, supply-chain attacks.",
+    "The last one ('network is homogeneous') is often ignored because it's inconvenient.",
+  ]}
+  realWorld="AWS's 'Well-Architected Framework' is structurally built around assumptions that these fallacies are wrong — every pillar (reliability, security, performance) maps to specific fallacies. Google's SRE book implicitly assumes all eight and designs against them. Every major cloud outage post-mortem reveals at least two fallacies that the team had quietly assumed held."
+/>
+
+## Interview pitfalls
+
+- Treating the local-dev case as the production case. The fallacies are invisible on localhost.
+- Assuming retry solves 'network is reliable.' It helps, but retry storms are their own fallacy.
+- Picking protocols without measuring transport cost. JSON everywhere is tempting; protobuf is correct for hot paths.
+- Forgetting fallacy #8. Your beautifully-designed service breaks the one corporate user whose proxy strips a header.

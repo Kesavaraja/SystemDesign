@@ -1,0 +1,108 @@
+---
+slug: geospatial-indexing
+journey: drift
+part: 2
+title: How geohash made "find my nearest driver" fast again
+chirpMoment: Month 2. 4,000 drivers in Mumbai. The find-a-ride query takes 1.2 seconds on evening peak. Riders see a spinner and close the app.
+topic: geospatial-indexing
+topics: [geospatial-indexing]
+checkQuestion: Why does geohash-prefix matching break down for queries that cross a prefix boundary, and how would you cover a rider who's standing exactly on one?
+---
+
+**Wednesday, 7:18 PM.** Meera called from an auto rickshaw somewhere near Khar station. Arjun could hear the horns, the specific angry chorus of Linking Road at a monsoon evening rush. "It's slow," she said. "I've refreshed four times. Suresh is three hundred meters away and I can't see him on the map."
+
+Arjun was at his desk in Lower Parel. He had a mug of filter coffee going cold next to a terminal window that was, for the first time since the launch, telling him something he didn't want to read.
+
+```
+GET /match 200 1247ms
+GET /match 200 1312ms
+GET /match 200 1184ms
+```
+
+Twelve hundred milliseconds. Six weeks ago, that same endpoint had served every query in under twenty. He had been waiting for this. In his head he had privately called it *the fall of the three-line query*, half joking, half not. He had not thought it would arrive on a Wednesday in the rain.
+
+He told Meera to stay in the auto. He opened a psql session to the production Postgres and typed the query the matching service ran every time a rider pressed the button. Then he prefixed it with `EXPLAIN ANALYZE`.
+
+```
+Seq Scan on drivers  (cost=0.00..2184.00 rows=400)
+  Filter: (available AND lat BETWEEN ... AND lng BETWEEN ...)
+Planning Time: 0.3 ms
+Execution Time: 1240 ms
+```
+
+Sequential scan. Postgres was reading the entire `drivers` table, every row, four thousand rows now, filtering down to four hundred candidates in the bounding box, then sorting them by Euclidean distance. The index on `(lat, lng)` he had added in week two was being politely ignored.
+
+He knew, as a textbook fact, why. A composite B-tree index on two columns can only use one of them for a range scan at a time; a bounding-box query — *lat between X and Y* and *lng between A and B* — needs both. Postgres looked at the plan, shrugged, and read the table.
+
+He thought of the napkin again. The rectangle of Bandra, the x's on it. He drew a new rectangle on a Post-it next to the keyboard. Then he drew a grid over it. Then he drew a smaller grid over that. Cells inside cells. He wrote the word **geohash** in the margin.
+
+**9:40 PM.** He called Meera back. She was home now, towel on her head.
+
+"I think I know what we do."
+
+"Tell me the story."
+
+"We put every driver in a labeled cell. The label is a string. Nearby cells share a prefix. So *find drivers near me* becomes *find drivers whose cell label starts the same as mine*, and that's a prefix scan, and Postgres loves prefix scans."
+
+She was quiet for a second. "Geohash."
+
+"Geohash."
+
+"Why didn't we start with this."
+
+"Because for forty drivers, we didn't need it. Now we do."
+
+She laughed. "You and your taxes."
+
+He went to the whiteboard in the corner of his room. He drew the planet, which came out as a wobbly oval, and then a tree. One character of geohash divided the planet into 32 cells. Two characters subdivided each cell by 32 again. Seven characters got you to about 150 meters. Six to a kilometer. Five to five kilometers. He wrote some examples.
+
+```
+Bandra station:         tdv5yt3
+Bandra W residential:   tdv5yt4
+Lower Parel:            te7w7mj
+Delhi:                  tuvz4p1
+```
+
+Two points whose geohashes shared a seven-character prefix were within a hundred and fifty meters of each other. Beautiful, really — a string comparison standing in for a distance calculation.
+
+**Thursday, 1:30 AM.** The schema change was six lines of SQL.
+
+```sql
+ALTER TABLE drivers ADD COLUMN geohash CHAR(7);
+CREATE INDEX idx_drivers_geohash ON drivers(geohash, available);
+```
+
+The heartbeat endpoint now recomputed the geohash on every driver update. The matching query became a range scan:
+
+```sql
+SELECT id, lat, lng
+FROM drivers
+WHERE geohash BETWEEN $prefix_start AND $prefix_end
+  AND available = true
+ORDER BY earth_distance(ll_to_earth(lat, lng), ll_to_earth($1, $2))
+LIMIT 5;
+```
+
+He ran the new query against a staging snapshot. 18 milliseconds. He ran it again, and again, and once more just because he wanted to see the number. 18, 19, 17, 18. Postgres was doing a B-tree range scan now, pulling only the small handful of drivers in the rider's cell, and sorting that small handful. The 4,000-row sequential scan was gone.
+
+He deployed at 2:15 AM. He watched the dashboard he had, by that point, built — a single Grafana page with request time and rate on it. The p99 for `/match` collapsed from 1.2 seconds to 24 milliseconds inside a minute. He texted Meera. She did not reply because she was asleep.
+
+**Friday morning.** Suresh called the office line, which rang through to Arjun's cell.
+
+"Sir," he said, "I don't know what you did. But today I got two riders in ten minutes and one of them did not even hang up. Please do that thing again."
+
+Arjun laughed and said he would.
+
+## The edge case he almost missed
+
+He caught it on Friday afternoon, in a quiet hour, and it bothered him until he fixed it. Imagine a rider standing exactly on the border between two geohash cells. The nearest driver, 100 meters away, might sit in the *neighboring* cell. The query looking at only the rider's cell would return nothing, even though drivers were right there.
+
+He widened the search. The query now looked at the rider's center cell plus all eight neighbors — a 3×3 grid of cells around the rider. At the 1-kilometer cell size, that was a 3-kilometer search envelope. The center cell did the work 99% of the time. The neighbors were insurance against someone standing on a border in Khar.
+
+He drew the 3×3 grid on the Post-it on his monitor and stuck it up.
+
+## The topics that fixed this
+
+- **[Geospatial indexing](/topic/geospatial-indexing)** — geohashes, S2 cells, H3, and the tradeoffs between them.
+
+**What broke next**: riders complained that drivers "disappeared" on the map. The driver was still there; the UI wasn't.

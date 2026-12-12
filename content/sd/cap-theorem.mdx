@@ -1,0 +1,54 @@
+---
+slug: cap-theorem
+title: CAP Theorem
+level: SD
+difficulty: Beginner
+tags: [distributed, consistency, availability]
+summary: In a partition, you choose between consistency and availability. Everything else is spin.
+nextLevel:
+  - consistency-models
+  - database-choice-sql-vs-nosql
+---
+
+## The one-sentence version
+
+When a network partition splits your distributed system, **you cannot stay fully consistent and fully available at the same time**. You get to pick one.
+
+## What the letters actually mean
+
+- **Consistency (C)** here is *linearizability*: every read sees the latest successful write across all nodes. Narrower than the "C" in ACID.
+- **Availability (A)**: every non-failed node returns a non-error response for every request.
+- **Partition tolerance (P)**: the system keeps running when the network drops messages between nodes.
+
+Networks fail. You don't get to opt out of **P**. CAP is really a choice between **CP** and **AP** — only during a partition.
+
+## When this matters
+
+A healthy system runs in a third mode, sometimes called **PACELC**: during a partition, pick CP or AP; **else**, pick latency or consistency. Most real systems tune for latency most of the time and sacrifice linearizability as a result.
+
+<ProsCons
+  pros={[
+    "Simple framing for interview whiteboards",
+    "Forces explicit tradeoffs between staleness and downtime",
+    "Maps cleanly to common database choices",
+  ]}
+  cons={[
+    "Binary framing — real systems live on a spectrum",
+    "Ignores partial partitions, slow links, and gray failures",
+    "Says nothing about latency, which is what users actually feel",
+  ]}
+  realWorld="A payment ledger at a bank picks CP: if two datacenters can't talk, the one that can't reach consensus rejects writes rather than risk double-spending. A product catalog picks AP: better to serve a slightly stale price than return 500s during a hiccup."
+/>
+
+## How to use it in an interview
+
+1. Classify the system: is wrong data worse than no data, or the reverse?
+2. If wrong-data-is-worse (payments, bookings, inventory holds), lean CP.
+3. If no-data-is-worse (feeds, product catalogs, recommendations), lean AP.
+4. Say how you'll reconcile: quorum reads/writes, read-repair, vector clocks, CRDTs.
+
+## Pitfalls
+
+- Treating CAP as a static label of a database. Most real DBs are tunable.
+- Confusing CAP's "C" with ACID's "C". They are unrelated.
+- Forgetting latency — a system that's "available" but 20× slower during a partition is not usable.

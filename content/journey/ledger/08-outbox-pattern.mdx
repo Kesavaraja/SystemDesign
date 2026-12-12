@@ -1,0 +1,121 @@
+---
+slug: outbox-pattern
+journey: ledger
+part: 8
+title: The Kafka publish that went out without the DB write — and the table that made them one
+chirpMoment: "Monday, 6:58 PM. A finance partner subscribes to Ledger's event stream. Aditi writes `db.commit(); kafka.publish(event);` and sleeps well for four days. On the fifth day a crash between the two lines leaks a phantom event the database never recorded."
+topic: outbox-pattern
+topics:
+  - outbox-pattern
+  - event-driven-architecture
+  - message-broker-comparison
+---
+
+**Monday, 6:58 PM.** The finance partner was a mid-size NBFC called SunRidge Finance — one hundred and eighty people, Chennai-based, fast-growing, with a data team that had given Aditi a one-page document specifying what they wanted from Ledger. One line in particular had taken a week of back-and-forth to agree on:
+
+> *Every state-changing event in the merchant payment lifecycle, as it occurs, published to a Kafka topic named `ledger.events.v1` with the schema attached, with at-least-once delivery.*
+
+Aditi had, by this point, seventy-six event types in the event log. She knew which ones SunRidge cared about. She wrote, that Monday evening, what she privately called *the simple version*:
+
+```python
+def record_event(event):
+    with db.transaction():
+        db.execute("INSERT INTO event_log (...) VALUES (...)", event)
+    kafka.publish("ledger.events.v1", event)
+```
+
+It passed her tests. It passed the staging smoke tests. She shipped it on Tuesday. SunRidge's pipeline lit up within an hour. By Wednesday they had consumed a hundred and forty thousand events.
+
+For four days, Aditi slept well.
+
+**Friday, 2:04 AM.** The pager fired. A worker process had crashed — out of memory, a leaky deserializer she had meant to fix — in the middle of a batch of events. When the process restarted and processed its backlog, everything looked correct. The dashboard looked correct. SunRidge's pipeline looked correct. Aditi silenced the pager, went back to bed, and told herself she'd fix the OOM in the morning.
+
+**Saturday, 9:30 AM.** An email from SunRidge's data team.
+
+> We ran a reconciliation of our consumed-events stream against your admin API and we are seeing a discrepancy. We have fourteen events on our side that do not exist in your event_log. All fourteen are of type `merchant_limit_increased`, all occurred around 2:04 AM Friday, and all have event_ids that do not appear in your admin API's event-detail endpoint. Can you confirm?
+
+Aditi read the email twice. Fourteen events in Kafka that did not exist in Postgres. She felt the specific, cold tilt that came when she recognized a failure mode before she understood the mechanism.
+
+She called Ravi.
+
+**10:14 AM.** Ravi came in on a Saturday, which was the first time since he'd started that he had done so. He was wearing a plain grey t-shirt instead of the usual button-down, and he had the paper notebook in one hand and no satchel. He sat down next to Aditi. He asked her to show him the record_event function.
+
+She showed him the simple version.
+
+He looked at it for several seconds.
+
+"You have a dual-write problem," he said.
+
+"I know."
+
+"Do you."
+
+"Yes. Writing to two systems in a single function call is not atomic. If we crash between the commit and the publish, the event is in the database but not in Kafka. If we crash during the publish and the publish partially succeeds, the event is in Kafka but — actually, how is it in Kafka when it's not in the database?"
+
+Ravi flipped his notebook to a page that had a hand-drawn sequence diagram.
+
+"Let me walk you through what I think happened at 2:04 AM. Your worker was processing a batch. For event number three in the batch, it executed:
+
+1. BEGIN transaction.
+2. INSERT INTO event_log.
+3. COMMIT.
+4. kafka.publish(event).
+
+For events one and two, all four steps succeeded. For event three, steps one through three succeeded. Before step four, the worker OOM'd. The container restarted. On restart, it picked up the batch again — because your batch-processing is idempotent at the batch level, and it correctly re-processed event three. But now, on this second pass, step two failed with a unique-key violation — because the row already existed. Your error handler caught the violation, logged a warning, and skipped the row. It never published event three to Kafka. So event three is in the database but not in Kafka — the opposite problem from what SunRidge is reporting."
+
+"Then how are there fourteen events in Kafka that aren't in the database."
+
+"Let me keep going. I think the worker, when it restarted, did not re-process only event three. It re-processed the entire batch. For events one and two — which had already been both inserted and published — the insert failed with unique-key violation and was skipped. For event three, same. For events four through seventeen, the insert happened again? No. The insert was correctly skipped. But — look at the Kafka publish code. Is it inside or outside the unique-key check?"
+
+Aditi looked at her code. The Kafka publish was unconditional. If the INSERT failed with a unique-key violation, the code caught the exception, logged a warning, and *proceeded to publish to Kafka anyway*, because Aditi had thought — days earlier, while writing it — that re-publishing was safer than not publishing.
+
+"Oh no."
+
+"Yes. So on the restart, the worker re-published events one through fourteen to Kafka — those being the ones that had already been processed before the crash. SunRidge consumed them as new events. They did not see the duplicate because their deduplication is by event_id, and the event_ids were the same. So they assumed these were new events that your database had somehow lost."
+
+"Wait. If the event_ids were the same, their deduplication should have caught them. They shouldn't have seen fourteen phantoms."
+
+"Right. So there's a second bug. Let me see the Kafka publish."
+
+Aditi showed him. On republish, the worker re-generated the Kafka message with a fresh `kafka_message_id`, and SunRidge's deduplication was keyed on the Kafka message ID, not on the Ledger event_id.
+
+"Two bugs," Ravi said. "The first is architectural: dual writes. The second is incidental: your Kafka messages don't carry the business event_id as the deduplication key. We will fix both. We fix the second one first because it is small. We fix the first one properly because it is the pattern we will use forever."
+
+**12:30 PM.** They changed the Kafka message schema to carry the `event_id` as a header field that SunRidge would deduplicate on. SunRidge's data team agreed over a Zoom call to re-reconcile against that field; the fourteen phantom events disappeared from their view, because they were the same events as fourteen real ones.
+
+Then Ravi drew the outbox pattern on the whiteboard.
+
+"We introduce a new table," he said, "called `outbox`. Its columns are `id`, `event_id`, `topic`, `payload`, `created_at`, `published_at` (nullable). When we record an event in the event_log, we also insert a row into outbox *in the same database transaction*. Both writes commit together or neither does. The commit is atomic because it is one database.
+
+"Then — separately — a background publisher process polls the outbox for rows where `published_at IS NULL`, publishes them to Kafka, and marks them as published. The publisher is idempotent: if it crashes after publishing but before marking, it will republish, and SunRidge's deduplication (now keyed on the event_id in the header) will absorb the duplicate.
+
+"The invariant: if a row exists in event_log with a given event_id, a corresponding row exists in outbox. If a row exists in outbox, it will eventually be published. Therefore: every event in event_log is eventually in Kafka. Never a phantom. Never a missed event. The transactional guarantee of the database is what makes this work."
+
+Aditi wrote the publisher that afternoon. It polled the outbox every two hundred milliseconds in production. It batched publishes. It handled Kafka errors with exponential backoff. It marked `published_at` only after Kafka acknowledged the publish. The outbox table was partitioned by day for efficient pruning; rows older than seven days whose `published_at` was set got archived.
+
+**5:40 PM.** She deployed it. She tailed the outbox worker's logs. The next event — a routine KYC verification — flowed through: event_log INSERT and outbox INSERT in the same transaction, committed together. Two hundred milliseconds later the publisher picked it up, published to Kafka, marked outbox. SunRidge consumed it. Dashboard, event log, outbox, Kafka, SunRidge: all five sides agreed.
+
+Ravi closed his notebook.
+
+"This is the right shape," he said. "Now when a worker crashes between any two steps, the outbox is the authority on *what should be published*, and the database transaction is what guarantees no event exists in one system without existing in the other."
+
+**9:14 PM.** Aditi walked home along FC Road. The post-monsoon air was heavy. She was thinking about the shape of the pattern: the outbox was a way of making two systems into one, at least for the purposes of the one invariant that mattered. You could not write atomically to two systems. But you could write atomically to one system, and let the other system *read* from the first, and get almost the same thing.
+
+The things she now understood:
+
+- Dual writes are a lie. If the function body contains writes to two different systems, something will eventually commit one and not the other.
+- The outbox pattern turns dual writes into a single write plus asynchronous propagation.
+- The propagator is idempotent and durable. Consumers deduplicate on a business key.
+- The cost is latency: Kafka sees the event a short time after the database does. For Ledger's purposes, two hundred milliseconds was fine. For something latency-critical, you shrink the polling interval, or you move to change-data-capture off the WAL, which is Ravi's chapter next month.
+
+She wrote in her notebook: *the outbox is a letter you drop in a box you can see, and someone else carries it. You can't carry it yourself and also stay home.*
+
+She did not know, as she wrote it, that SunRidge would, within eight weeks, announce plans to use Ledger for their own merchant acquiring in Europe, and that this would raise a question Ledger had not faced before: what does *consistency* mean when the primary database is in Mumbai and a merchant's dashboard is being read in Frankfurt, and the round-trip is one hundred and eighty milliseconds, and the number of trade-offs that each add up to *this is slower than it should be* is suddenly very large.
+
+## The topics that fixed this
+
+- **[Outbox pattern](/topic/outbox-pattern)** — one atomic database write, asynchronous propagation; the only safe way to write to two systems.
+- **[Event-driven architecture](/topic/event-driven-architecture)** — events as the contract between systems, with the outbox as the bridge.
+- **[Message broker comparison](/topic/message-broker-comparison)** — the broker (Kafka, in Ledger's case) and its deduplication model as part of the design.
+
+**What broke next**: Ledger's European launch forced Aditi to confront what *consistency* meant across a 180ms round-trip, and the choices she had been making without naming them finally had to be named.

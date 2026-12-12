@@ -1,0 +1,193 @@
+---
+slug: thread-pool
+title: Thread Pool
+level: LLD
+difficulty: Intermediate
+tags: [concurrency, scheduling, resource-management]
+prerequisites: [caching-strategies]
+summary: Reuse a fixed set of worker threads to process a queue of tasks. One of the few concurrency primitives every language ships. Pick the wrong configuration and you create the deadlock, resource exhaustion, or throughput cliff you were trying to avoid.
+nextLevel:
+  - bulkhead-isolation
+  - backpressure
+---
+
+## The problem it solves
+
+Spawning a thread per task:
+- OS cost: 1-2 MB stack + kernel structures per thread.
+- Context-switch cost: 10-100 μs per switch.
+- Hard ceiling: ~10k threads before OS stops being happy.
+
+For a web server receiving 10k requests/sec, thread-per-request is dead on arrival. Pool reuses threads:
+
+```
+            ┌──────────────┐
+Task ──────►│ Task queue   │
+            └──────┬───────┘
+                   │
+      ┌────────────┼────────────┐
+      ▼            ▼            ▼
+  ┌──────┐     ┌──────┐     ┌──────┐
+  │ W1   │     │ W2   │ ... │ Wn   │   ← fixed pool of N workers
+  └──────┘     └──────┘     └──────┘
+```
+
+N workers, each loops: dequeue task, run, dequeue next. Submission just enqueues.
+
+## Implementation
+
+```ts
+interface Task { run(): void | Promise<void> }
+
+class ThreadPool {
+  private queue: Task[] = []
+  private workers: Worker[] = []
+  private shutdown = false
+
+  constructor(size: number) {
+    for (let i = 0; i < size; i++) {
+      this.workers.push(this.spawn())
+    }
+  }
+
+  submit(task: Task): void {
+    if (this.shutdown) throw new Error('pool shut down')
+    this.queue.push(task)
+    this.notify()
+  }
+
+  private async worker(): Promise<void> {
+    while (!this.shutdown) {
+      const task = await this.dequeueBlocking()
+      if (!task) break
+      try {
+        await task.run()
+      } catch (e) {
+        console.error('task failed', e)
+      }
+    }
+  }
+
+  async shutdownGracefully(timeoutMs: number): Promise<void> {
+    this.shutdown = true
+    this.notifyAll()
+    await Promise.race([
+      Promise.all(this.workers.map(w => w.done)),
+      sleep(timeoutMs),
+    ])
+    // workers still running? cancel them (platform-specific)
+  }
+}
+```
+
+Core concepts (language-dependent on syntax but universal in concept):
+
+- **Blocking dequeue**: worker blocks if queue empty, wakes on submit.
+- **Submit**: enqueue + wake one waiting worker.
+- **Shutdown**: signal workers to finish; wait with timeout.
+
+## Pool sizing
+
+The single most important decision. Little's Law: `L = λ × W`.
+
+- **CPU-bound**: pool size ≈ number of CPU cores. More than that and workers just contend for CPU.
+- **I/O-bound**: pool size ≈ `cores × (1 + wait_time / compute_time)`. If each task waits 90% of the time, you can have 10× cores workers.
+- **Mixed**: measure. Don't guess.
+
+Common rules:
+- Fixed-size thread pool: predictable memory + CPU. Pick size based on measurement.
+- Cached thread pool: grows unbounded on demand, idle timeout. Convenient; dangerous — can create thousands of threads under spike.
+
+Java's `Executors.newFixedThreadPool(N)` vs `newCachedThreadPool()` — the former is almost always what you want.
+
+## Queue type
+
+- **Unbounded queue**: pool accepts any load. Memory bomb. Submits never fail; backpressure never happens.
+- **Bounded queue**: capacity cap. When full, submit either blocks or throws. The right default for most services.
+- **Zero-capacity (synchronous handoff)**: submit blocks until a worker is available. Perfect backpressure, zero buffering.
+
+Pick bounded. Pick the right size via Little's Law.
+
+## Rejection policies
+
+When the queue is full:
+
+1. **Abort / throw**. Caller handles. Explicit.
+2. **Caller-runs**. Submitting thread executes the task itself. Natural backpressure — submitter slows down.
+3. **Discard**. Silently drop. Only acceptable for low-priority telemetry.
+4. **Discard oldest**. Make room for new, drop the queue head. Good for "latest matters" (metrics, dashboards).
+
+Java's `ThreadPoolExecutor` supports all four via `RejectedExecutionHandler`. Caller-runs is the under-appreciated default.
+
+## Work-stealing pools
+
+A different design: each worker has its own local queue. When idle, a worker steals from another's queue.
+
+- **Pros**: fewer global-queue contention points; better scaling on many cores.
+- **Cons**: more complex; task latency less predictable (stolen tasks might run on a cold cache).
+
+ForkJoinPool (Java), Tokio's work-stealing executor (Rust), Go's runtime scheduler — all work-stealing.
+
+Use case: CPU-bound compute with lots of short tasks. Don't use for task queues with few, long-running tasks.
+
+## Common failure modes
+
+### Deadlock via self-submission
+
+```
+Pool.submit(task A)
+  → task A does: Pool.submit(task B); await task B
+```
+
+If pool has size 1, A holds the only worker, B is queued, B never runs. Deadlock.
+
+Fix: don't block waiting for work inside a pool worker. Or use separate pools for dependent work (bulkhead pattern).
+
+### Starvation on priority
+
+Mix fast tasks (1ms) and slow tasks (10s) in one pool. Slow tasks tie up workers; fast tasks starve.
+
+Fix: separate pools (bulkhead), priority queue, timeout slow tasks.
+
+### Context propagation loss
+
+A worker doesn't automatically inherit the submitter's context (log tags, trace spans, auth principal). Request-scoped context breaks.
+
+Fix: explicitly capture context in the task, restore inside `run()`. Frameworks (Spring, Scala's Future with implicit ExecutionContext) handle this; raw threads don't.
+
+### Pool-per-dependency explosion
+
+Over-apply [bulkhead isolation](/topic/bulkhead-isolation): 50 downstream dependencies × 20-thread pools each = 1000 threads just for isolation. Pool count has a cost.
+
+Fix: pool per criticality class (critical / normal / optional), not per dependency.
+
+## Modern alternatives
+
+- **Virtual threads** (Java 21+, Project Loom): millions of lightweight threads; eliminates most "thread pool" use cases. Your code looks blocking; runtime schedules.
+- **Async runtimes** (Tokio, asyncio, Node event loop): single-threaded event loop + task queue. Different model, same purpose.
+- **Actor systems** (Akka, Erlang): each actor has its own mailbox; messages distributed across worker threads.
+
+Thread pools are still the default for Java/C++/C# in 2026; async for Rust/Python/Node. Know both.
+
+<ProsCons
+  pros={[
+    "Amortizes thread creation cost across many tasks.",
+    "Bounds resource usage (threads, memory) — predictable.",
+    "Simple API: submit a task, get a future.",
+    "Composable with queues, rejection policies, and bulkheads.",
+  ]}
+  cons={[
+    "Wrong size is a silent problem — undersized = starvation, oversized = contention.",
+    "Context propagation is manual in most stacks.",
+    "Self-submission deadlocks are easy to hit and hard to notice.",
+    "Virtual threads / async obsolete much of the manual pool-sizing work; legacy code still uses pools.",
+  ]}
+  realWorld="Java's `ThreadPoolExecutor` powers Tomcat, Netty, Kafka clients — essentially every JVM server. Nginx's worker pool + epoll is a thread-pool pattern applied to connection handling. Apache Spark's execution model is work-stealing thread pools per executor. Netflix moved many services to virtual threads in 2023-24 — the 10× reduction in pool complexity is driving broader adoption."
+/>
+
+## Interview pitfalls
+
+- Unbounded pool size. 'We'll just spawn more threads.' Memory and context-switch cost compounds.
+- Unbounded queue. Pool stays alive; memory grows forever; eventual OOM.
+- No rejection policy. What happens when the queue is full matters — have an answer.
+- Blocking inside a pool worker on work from the same pool. Classic deadlock.

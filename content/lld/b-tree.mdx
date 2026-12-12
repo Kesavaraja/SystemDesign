@@ -1,0 +1,161 @@
+---
+slug: b-tree
+title: B-Tree
+level: LLD
+difficulty: Intermediate
+tags: [storage, data-structures, read-heavy]
+prerequisites: [caching-strategies]
+summary: Postgres, MySQL, SQLite, every traditional RDBMS uses it. The fan-out tree that turns O(log N) disk reads into O(log_B N), where B is the branching factor — 100+ in practice.
+nextLevel:
+  - lsm-tree
+  - write-ahead-log
+---
+
+## Why not a binary tree
+
+A binary search tree on disk = `log2(N)` disk reads per lookup. For 1B records: 30 disk reads. At 10ms per seek on HDD: 300ms per query. Unusable.
+
+A B-tree with branching factor 100 = `log_100(N)` reads. For 1B: 5 reads. 50ms. Usable.
+
+The whole idea: pack many keys per node so the tree stays shallow.
+
+## Structure
+
+```
+                [ 50 | 100 | 200 ]
+               /       |      |    \
+             /         |      |     \
+       [10|30]  [60|80|90]  [120|180]  [220|300|500]
+        / | \    /| | \     /  |   \    / | | \
+       leaves...
+```
+
+- **Internal nodes**: contain keys that act as separators. `≤ 50` goes left, `> 50` and `≤ 100` goes middle, etc.
+- **Leaf nodes**: contain all actual values. Linked horizontally in B+trees for range scans.
+- **Branching factor** (`B`): typically 100-200. One disk page = one node. Disk page size (4-16 KB) / (key size + pointer) = B.
+- **Depth**: 3-5 levels for billions of rows.
+
+## B-tree vs B+tree
+
+Most "B-trees" in databases are actually B+trees:
+
+- **B-tree**: values can live in internal nodes. Node = (keys, values, pointers).
+- **B+tree**: values only in leaves. Internal nodes are pure navigation. Leaves linked for range scan.
+
+B+tree advantages:
+- More keys per internal node (no value storage) = higher branching factor = shallower tree.
+- Range scans are cheap — walk the leaf linked list.
+- Keys can be repeated for navigation without wasting space on values.
+
+Essentially every production B-tree is a B+tree.
+
+## Operations
+
+### Lookup
+
+```
+Start at root.
+Binary search within the node for the target key.
+Descend to the matching child.
+Repeat until leaf.
+```
+
+Each node access = one disk read (or page cache hit). Cost: `O(log_B N)` reads.
+
+### Insert
+
+```
+Walk to the target leaf (as in lookup).
+Insert the key into the leaf.
+If leaf is full: split into two nodes, promote middle key to parent.
+  If parent overflows, recursively split up to root.
+  If root splits: new root, tree grows one level.
+```
+
+Splits propagate rarely — amortized O(1) per insert, with occasional cascading.
+
+### Delete
+
+```
+Walk to the leaf.
+Remove the key.
+If leaf is too empty (< 50% capacity): merge with sibling or redistribute.
+  If merge empties the parent, recursively merge up to root.
+```
+
+Less common than insert in real workloads; often implemented as "mark deleted" + background vacuum.
+
+## Page cache is the whole story
+
+Disk access is slow. Fixed trick: cache hot pages in RAM.
+
+- Modern DBs cache index pages aggressively — the top 2-3 levels of the B-tree are usually always in RAM.
+- Only the bottom 1-2 levels actually touch disk per query.
+- A 1TB index with 4KB pages and 64GB RAM caches the top 16M pages — plenty for the hot upper levels.
+
+B-tree performance is really "page cache performance." Random leaf access is the cost.
+
+## Where B-trees win
+
+- **Point queries**: single path from root to leaf. Fast.
+- **Range scans**: B+tree leaves linked — scan sequentially.
+- **Mixed workloads**: predictable read + write performance.
+- **Concurrency**: well-understood locking patterns (latch coupling, optimistic concurrency).
+
+## Where B-trees lose
+
+- **Write-heavy workloads**: every write mutates a leaf page, usually a random one on disk. Write amplification is high (page-sized writes for tiny changes). See [LSM tree](/topic/lsm-tree) for the alternative.
+- **Hot keys**: popular index entries create cache contention; no built-in mitigation.
+- **Wide value storage**: large values bloat leaves; most B-trees store large values in overflow pages.
+
+## Fill factor and splits
+
+Leaves aren't filled 100%. Reasons:
+- **Leaves at 100% split on first insert.** Starting at 70-80% full keeps room.
+- **Monotonic inserts** (auto-increment IDs) always insert at the end — special case where fill can safely be 100%.
+- **Random inserts** keep leaves at ~70% full on average with normal fill factor.
+
+Postgres tunable: `FILLFACTOR` per index. Lower = less immediate splits, more space.
+
+## Concurrency
+
+Multiple threads walking the same tree. Options:
+- **Lock-coupling (latch-crabbing)**: grab parent latch, grab child latch, release parent. Scales well.
+- **Optimistic**: read without locks, verify version on commit.
+- **Bw-Tree** (Microsoft, 2013): lock-free, log-structured. Experimental.
+
+Postgres, MySQL InnoDB, SQLite all use variants of lock-coupling.
+
+## Index vs table
+
+A B-tree can be:
+- **Primary** (clustered): the leaves contain the full row. MySQL InnoDB does this — the primary key *is* the table order.
+- **Secondary** (non-clustered): the leaves contain (key, pointer to row). The row lives elsewhere.
+
+Clustered primary keys give fast row reads but one random write per row insert. Non-clustered gives flexibility but one extra lookup per row.
+
+Postgres: all indexes are non-clustered. Row storage is a separate heap.
+MySQL InnoDB: primary index is clustered; secondary indexes point to the primary key (not a row pointer).
+
+<ProsCons
+  pros={[
+    "Shallow tree even for billions of keys — 3-5 disk reads per lookup.",
+    "Fast point queries and range scans in one data structure.",
+    "Mature: concurrency, crash recovery, and tuning are well understood.",
+    "Predictable latency; no background compaction to interfere with user queries.",
+  ]}
+  cons={[
+    "Write-heavy workloads amplify poorly — one row update = one page write.",
+    "Index pages fragment; `VACUUM` / `REINDEX` is operational overhead.",
+    "Hot pages create contention; no built-in sharding.",
+    "Large indexes with random inserts churn the page cache; disk I/O becomes the bottleneck.",
+  ]}
+  realWorld="Postgres, MySQL (InnoDB), SQLite, Oracle, SQL Server, DB2 — every traditional RDBMS uses a B+tree for its primary and secondary indexes. The 1978 Bayer & Unterauer paper introduced B+trees; the format hasn't fundamentally changed in 45 years. Modern optimizations (fractal trees from TokuDB, Bw-Trees from Microsoft) try to blend B-tree reads with LSM writes — niche but technically interesting."
+/>
+
+## Interview pitfalls
+
+- Confusing B-tree with binary tree. The 'B' is for Bayer, not 'binary.'
+- Not naming the branching factor. '100' matters — it's why the tree stays shallow.
+- Forgetting B+ linked leaves for range scans. 'How does ORDER BY work on an indexed column?' is the question.
+- Treating writes as free. Every update touches a page; random updates amplify to full-page writes.

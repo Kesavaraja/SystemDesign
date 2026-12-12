@@ -1,0 +1,110 @@
+---
+slug: hot-keys
+journey: drift
+part: 6
+title: How Drift survived a Coldplay concert's surge pricing
+chirpMoment: Year 1. Coldplay at Wankhede Stadium. 60,000 people walk out at 11:40 PM wanting rides home. The entire surge-pricing state for one city zone lives in a single Redis key. That key is now getting 200,000 reads per second.
+topic: hot-key-mitigation
+topics: [hot-key-mitigation, cache-stampede]
+---
+
+**Wankhede Stadium. 23:38.** Chris Martin was singing *Fix You* to sixty thousand people with their phone torches lit. Arjun was on his own balcony in Lower Parel, two kilometers away as the crow flew, with his laptop open and headphones in. He could hear the chorus faintly through the walls because the sound from Wankhede carried over Marine Lines on a still night. He was watching a Grafana dashboard that showed one specific Redis shard — the one that happened to hold the key `surge:wankhede` — at ninety-seven percent CPU.
+
+The rest of the Redis cluster was idling at fifteen percent.
+
+**23:40.** The song ended. The applause did not. It became, instead, a low human roar, and then a different kind of roar, as sixty thousand people stood up at once and began the slow walk toward the two exits that Wankhede had on its east side. Arjun could not see them. He could see their phones. Every one of those phones was opening the Drift app. Every one of those apps was asking the server for the current fare multiplier at Wankhede.
+
+The surge multiplier was a number — a floating-point ratio between supply (available drivers in the zone) and demand (pending ride requests in the zone). Drift stored it, like everything else in the real-time path, in Redis. One key per zone. A read-heavy, write-moderate value. For months, it had been fine. For months, each zone's traffic had been low enough that no single Redis shard noticed the load.
+
+At 23:40, `surge:wankhede` was taking two hundred thousand reads per second from one shard. That shard was running out of CPU. It was going to fall over. He could feel, in the shape of the graph, the specific way that a hot key fails — the shard stays alive but goes glacial, the latency on every operation on that shard climbs, and all the other keys unlucky enough to live on the same shard become slow too. One hot key could corrupt an entire slice of the cluster.
+
+He opened a Slack message to Meera. She was at the concert because of course she was.
+
+> **arjun**: wankhede key is molten. 97% cpu one shard. holding on.
+
+She replied with a single emoji that was probably supposed to be the Indian flag but rendered as a question mark on his desktop client.
+
+He could hear Chris Martin starting *Yellow*.
+
+**23:43.** The multiplier was climbing. The system *thought* there was wildly unmet demand because it was watching the signal — pending demand — grow faster than it was watching matched rides go out. But the signal lagged reality: half of the "pending" requests were already matched, they just hadn't propagated yet through the write path. Riders saw the price jump to 3.1x. They canceled. They booked an alternative. Drivers saw the surge drop as fast as it rose and became confused about where to go. The feedback loop oscillated because the signal and the truth were out of phase.
+
+He was not going to fix the oscillation tonight. He was going to fix the hot key. He had thought about the hot-key problem in the abstract for a year. He had never done it in production. He opened a new tab and started typing, with the slight queasy feeling of someone building a parachute on the way down.
+
+## Fix 1 — move the read off Redis entirely
+
+The read path was the first problem. Every rider's request to compute a fare was reading `surge:wankhede` out of Redis. Two hundred thousand of those per second was two hundred thousand reads of the same value, which was wasteful even before it was dangerous.
+
+He wrote a change that put an LRU cache in process. Every app server — he had a hundred of them running the matching API behind a load balancer — held an in-process cache of the top fifty zones' surge state. The cache refreshed every two seconds. A hundred servers refreshing every two seconds was fifty Redis fetches a second, aggregate, for the whole surge domain. Down from two hundred thousand. Four orders of magnitude.
+
+Two seconds of staleness was acceptable. Surge was already rounded in the UI to the nearest ten percent. Nobody was going to notice the extra delay.
+
+He deployed it at 23:51. He watched the shard's CPU for ninety seconds. It fell from 97% to 94% to 81% to 62% to 23%. Steady at 23%.
+
+He exhaled.
+
+## Fix 2 — split the write key
+
+The read path was fixed. The write path was going to be the next problem. Driver online/offline events updated supply. Rider demand events updated demand. Both wrote to `surge:wankhede`. On the concert night, those writes had been contending on one shard too, albeit less visibly than the reads.
+
+He did this fix on Thursday, in a calmer light. He split the single key.
+
+```
+surge:wankhede:supply
+surge:wankhede:demand
+```
+
+Two keys per zone. Twice the parallelism; different shards, in the usual case. He then split further — `surge:wankhede:supply:0` through `surge:wankhede:supply:31`, picked by `hash(driver_id) % 32`. Each driver event hit one of 32 shards for supply. The write contention vanished. The read path summed across all 32 shards every two seconds in the aggregator, which was not cheap but was only run by the background aggregator, not by every rider request. The expensive thing happened in a controlled place.
+
+Meera called on Thursday evening. "Explain the thirty-two to me."
+
+"If one key is too hot, you spread the writes across thirty-two keys. Nobody reads any individual one directly. The aggregator does a fan-out read every two seconds, sums them up, publishes the summary. Fan-out on write, fan-in on the aggregator, cached on read."
+
+"Why thirty-two."
+
+"Because it's enough. Not sixty-four, because then the fan-in read gets expensive. Not sixteen, because the hottest zone's writes fill it up again. Thirty-two is the number I wrote on the whiteboard and then didn't change."
+
+"Science," she said.
+
+"Engineering," he said.
+
+## Fix 3 — single-flight on cache refresh
+
+He noticed, on a sleepy Sunday afternoon, a subtle problem in fix #1 that he had not thought about yet. The in-process cache had a two-second TTL. A hundred app servers, each with their own clock, each refreshing on a TTL. If, by chance, several of them aligned, a cohort of refreshes happened at the same millisecond. All of them hit the same hot key at the same instant. A thundering herd on the cache-miss.
+
+He added jitter. The TTL became `2s + rand(0, 500ms)`. The alignment was unlikely in the first place; the jitter made it essentially impossible.
+
+He added in-process single-flight for good measure. When a cache entry expired on a server, exactly one goroutine refetched the value. Concurrent requests on that server queued on the refetch's result rather than racing to fetch themselves. If you had a thousand concurrent requests per server when the cache expired, Redis saw one request, not a thousand.
+
+The two fixes compounded. Alignment was unlikely; even if two servers aligned, each of them only issued one Redis request, not a flood.
+
+## The subtle one he found three weeks later
+
+This one scared him the most, because he almost missed it entirely.
+
+Drift had been adding cities. A new zone at Marine Drive came online in January. It was a cold zone, in the LRU sense — nobody's cache had it yet. On the first evening Drift opened rides at Marine Drive, a crowd of beachgoers came off the promenade at once and started booking rides home. The first rider's request reached a hundred app servers near-simultaneously, since the routing was round-robin. A hundred servers, none of which had Marine Drive in their caches, all simultaneously fetched the (cold) `surge:marine-drive` key from Redis. The hot-key problem was back, briefly, during the *promotion* of a zone from cold to warm.
+
+The cache didn't protect new zones.
+
+He wrote a promotion job. A background process watched the demand signal across all zones and *proactively* warmed any zone that crossed a threshold — twenty rider requests per minute, say — by pushing the surge state into every app server's cache before the first real surge-sensitive request arrived. By the time the cold zone became hot, it was already cached. The cold-start thundering herd vanished.
+
+He drew the lifecycle on the whiteboard. Cold → warming → warm → hot. Each transition had a defense:
+
+- **Cold → warming** — the promotion job pushes state proactively.
+- **Warming → warm** — in-process cache with jittered TTL.
+- **Warm → hot** — key splitting on the write path.
+- **Hot → molten** — this is the state he had been in on Coldplay night, and the whole stack above existed so he would never see it again.
+
+He put a note under the diagram that said: *most of the discipline is in the transitions, not the steady states.* He considered writing it on a Post-it for the monitor, but his monitor was running out of Post-its. He wrote it in his notebook instead.
+
+## What he thought about afterward
+
+He thought about Suresh. Suresh had done fourteen trips on Coldplay night, which was the most he'd ever done in a single evening. He had made ₹3,800 that night. He had sent a WhatsApp message to Meera at 02:17 AM that said, in English, *Madam, big night. Thank you.* Meera had forwarded it to Arjun. Arjun had read it in the morning while the city was quiet and smelled like the end of a monsoon.
+
+The hot-key work had been, like most of what he'd built that year, invisible. If he had done it right, nobody would ever know the shard had sat at 97% CPU for eleven minutes on a November Saturday. He was increasingly fine with his work being invisible. Invisibility was a kind of success.
+
+## The topics that fixed this
+
+- **[Hot-key mitigation](/topic/hot-key-mitigation)** — LRU caches, key splitting, single-flight, proactive promotion.
+- **[Cache stampede](/topic/cache-stampede)** — the thundering-herd family of failures and the full toolbox for them.
+
+**What broke next**: a payment-system double-charge made the local news.

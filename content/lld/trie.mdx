@@ -1,0 +1,202 @@
+---
+slug: trie
+title: Trie (Prefix Tree)
+level: LLD
+difficulty: Beginner
+tags: [data-structures, strings, search]
+prerequisites: [caching-strategies]
+summary: A tree where each edge is a character. O(K) search for K-length strings, no hashing. Autocomplete, routing tables, IP lookup, longest-prefix match — all built on tries.
+nextLevel:
+  - skip-list
+  - full-text-search-architecture
+---
+
+## The structure
+
+Instead of hashing, use the characters of the key as a path from root to node.
+
+```
+Insert: "cat", "car", "cart", "dog"
+
+         root
+         /  \
+        c    d
+        |    |
+        a    o
+       / \   |
+      t   r  g
+          |
+          t  ← marks end of "cart"
+```
+
+Each node:
+- Children indexed by character.
+- A flag indicating "this node is the end of a stored string."
+- Optionally, associated value (for key-value trie).
+
+Search for "cart": start at root → `c` → `a` → `r` → `t`. End-of-string flag set? Yes → key exists.
+
+## Implementation
+
+```ts
+class TrieNode {
+  children: Map<string, TrieNode> = new Map()
+  isEnd = false
+  value?: any    // optional payload
+}
+
+class Trie {
+  root = new TrieNode()
+
+  insert(key: string, value?: any): void {
+    let node = this.root
+    for (const ch of key) {
+      if (!node.children.has(ch)) {
+        node.children.set(ch, new TrieNode())
+      }
+      node = node.children.get(ch)!
+    }
+    node.isEnd = true
+    node.value = value
+  }
+
+  find(key: string): any {
+    let node = this.root
+    for (const ch of key) {
+      const next = node.children.get(ch)
+      if (!next) return undefined
+      node = next
+    }
+    return node.isEnd ? node.value : undefined
+  }
+
+  // All keys with the given prefix
+  startsWith(prefix: string): string[] {
+    let node = this.root
+    for (const ch of prefix) {
+      const next = node.children.get(ch)
+      if (!next) return []
+      node = next
+    }
+    const results: string[] = []
+    this.collect(node, prefix, results)
+    return results
+  }
+
+  private collect(node: TrieNode, path: string, out: string[]): void {
+    if (node.isEnd) out.push(path)
+    for (const [ch, child] of node.children) {
+      this.collect(child, path + ch, out)
+    }
+  }
+}
+```
+
+## Operations
+
+- **Insert**: O(K) where K = key length. Walks or creates one edge per character.
+- **Search**: O(K). Follows K edges.
+- **Delete**: O(K). Unlinks the terminal; optionally prunes childless intermediate nodes.
+- **Prefix search**: O(K + M) where M = number of matches to return.
+
+Space: O(total length of all keys). Worst case when keys share no prefixes = sum of key lengths.
+
+## Why not just a hash map?
+
+- **Hash map `get(key)`**: O(K) to hash the key, then O(1) lookup. ~equivalent in big-O to trie.
+- **Hash map `startsWith(prefix)`**: O(N × K) — scan every key. Tries do it in O(K + M).
+
+**Prefix queries are the trie's superpower.** Autocomplete, routing-table longest-match, dictionary lookup — all prefix-shaped problems.
+
+## Space optimizations
+
+A plain trie with 1M strings has millions of nodes, each with a map of children. Memory is the pain point.
+
+### Radix tree (Patricia trie)
+
+Collapse chains of single-child nodes into one edge labeled with the full substring.
+
+```
+Plain trie: c → a → r → t  (4 nodes for "cart")
+Radix tree: "cart"          (1 edge from root)
+
+When "car" is also inserted:
+Radix tree: "car" → "t"
+```
+
+Memory dramatically reduced. Linux's route table, Redis's RADIX hash tables use this.
+
+### Compressed character set
+
+- **Array-based children** for small alphabets (ASCII, 26 letters). Faster access, more per-node memory.
+- **Map-based children** for Unicode or sparse keys. Less memory when most children are absent.
+
+### DAWG (Directed Acyclic Word Graph)
+
+A trie minimized by merging equivalent subtrees. Suffix sharing. For dictionary-like datasets, 10× smaller.
+
+## Finite-State Transducer (FST)
+
+A trie-like structure that also stores a value per key, with extreme compression via shared suffixes. Elasticsearch/Lucene use FSTs for term indexes — millions of terms in a few MB.
+
+## Where tries ship
+
+### Autocomplete
+
+Type "san" → suggestions "sandwich," "sandbox," "sanford." Trie walked to "san," then enumerate all terminal descendants.
+
+Google's search autocomplete, address autocomplete, every IDE's symbol completion — all trie-shaped at the index layer.
+
+### IP routing tables
+
+Longest-prefix match: given IP `192.168.1.100`, find the most-specific route (e.g., `192.168.1.0/24` beats `192.168.0.0/16`). Binary trie on bit representation of IP; walk until no further child; use the deepest marked node's next-hop.
+
+Linux kernel routing, every router's forwarding table.
+
+### URL routing
+
+HTTP routers match request paths to handlers:
+
+```
+GET /users/:id/orders/:orderId
+```
+
+The router stores paths in a radix tree. Match in O(path length), extract parameters. Gin, Echo, Fastify all use radix routers.
+
+### Spell check / dictionary
+
+Dictionary stored as a trie. Membership check: O(word length). "Did you mean?" uses edit-distance search over the trie.
+
+### LevelDB / RocksDB in-memory index
+
+Not exactly a trie, but similar shape — ordered keys with prefix compression.
+
+## Common failure modes
+
+- **Memory explosion**: naive trie with 1M strings and no compression can be gigabytes. Use radix trees.
+- **Terminal flag confusion**: forgetting to mark end-of-key means `cat` would match if `cats` is inserted (walking to `cats` passes through `cat`'s path). Terminal flag is non-negotiable.
+- **Unicode handling**: tries on characters assume you know what a "character" is. UTF-8 bytes vs code points vs grapheme clusters — pick one.
+- **Not deleting internal nodes**: after removal, intermediate nodes with no children should be pruned to reclaim memory.
+
+<ProsCons
+  pros={[
+    "O(K) operations regardless of dataset size — predictable even for millions of keys.",
+    "Prefix queries are native, not retrofitted.",
+    "No hash collisions — unlike hash maps.",
+    "Supports range queries on strings naturally.",
+  ]}
+  cons={[
+    "Memory-heavy for sparse keys unless compressed (radix tree).",
+    "Pointer-chasing per character — cache-unfriendly on large tries.",
+    "Alphabet size affects per-node memory (26 vs 256 vs Unicode).",
+    "Delete + prune is more complex than it looks; easy to leave dangling nodes.",
+  ]}
+  realWorld="Linux's kernel routing table uses a radix tree for longest-prefix match on every packet. Redis's RADIX hash (used internally for cluster slots, stream IDs) is a radix tree. Lucene's FST indexes millions of terms in a few MB. HTTP routers (Gin in Go, Fastify in Node) use radix trees for route matching — faster than regex, more expressive than exact match. Scrabble and spellcheck solvers use DAWG-compressed tries."
+/>
+
+## Interview pitfalls
+
+- Reaching for hash map when prefix queries are the point. Hash maps don't do prefixes.
+- Not naming radix tree when memory is a concern. Plain tries blow up on real datasets.
+- Forgetting the terminal flag. 'app' vs 'apple' ambiguity.
+- Ignoring Unicode. Keys aren't always ASCII; tokenization matters.

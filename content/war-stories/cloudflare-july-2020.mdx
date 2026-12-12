@@ -1,0 +1,45 @@
+---
+slug: cloudflare-july-2020
+title: Cloudflare July 2020 — 27 minutes of global outage
+date: 2020-07-17
+company: Cloudflare
+impact: 27 minutes of global HTTP(S) edge outage. Thousands of customer sites down. Discord, Shopify, politifact, Zendesk all affected.
+summary: A router config change that was supposed to reduce congestion on one backbone link accidentally sent all traffic through a single Atlanta router, which melted. The change had passed review, lint, and canary.
+preventedBy:
+  - load-balancing
+  - sync-vs-async-communication
+tags: [networking, config-deploy, bgp, canary]
+---
+
+## What happened
+
+Cloudflare ran its own global backbone to connect its ~200 datacenters. They used a form of traffic engineering to balance load across backbone links.
+
+A network engineer prepared a router config change to address congestion between Atlanta and Washington DC. The change used an unusual syntax — `delete` a specific route and `add` a more-specific one. In theory, a surgical update.
+
+In practice, the way the router parsed the change caused it to drop *all* routes between a set of datacenters except through Atlanta. Traffic for the entire backbone funneled through a single Atlanta router. That router's packet buffers filled immediately. Loss rates went to 100%.
+
+27 minutes later, the engineer realized, rolled back, and the backbone restored.
+
+## Why it broke
+
+1. **The config was deployed globally in one shot.** No per-region canary. No progressive rollout.
+2. **The router config language was permissive.** The syntax accepted a semantically-dangerous change without complaint.
+3. **Monitoring was wired to detect packet loss**, but by the time packet loss shows up globally, it's already global. The signal came after the damage.
+4. **Rollback required another config change**, which took long enough to compose, review, and apply that most of the outage was spent in the "rollback is coming" phase.
+
+## What would have prevented it
+
+- **Progressive rollout per region.** Even 5 minutes of a bad config on one region is survivable; 27 minutes everywhere is a headline.
+- **Shadow mode / dry-run** for router configs — compute what the resulting routing table *would* look like before applying, compare against a sanity check (e.g. "no single router may carry > X% of global traffic").
+- **Automatic rollback on health-check regression.** If packet loss in a region jumps 10x within 60 seconds of a deploy, roll it back without waiting for a human.
+- **Backbone diversity.** The vulnerability was that *all* traffic could funnel through one node. The design should make that physically impossible, not just unlikely under normal conditions. See [load balancing](/topic/load-balancing).
+
+## The interview lesson
+
+Deploys that touch control planes (networking, routing, DNS, feature flags, auth) need stronger safeguards than deploys that touch application code. Specifically:
+
+1. **No global atomic changes.** Progressive rollout is non-negotiable.
+2. **Preview the end state before applying.** A diff isn't enough; you need the computed result.
+3. **Automatic rollback on health-check failure**, with the rollback path tested as rigorously as the forward path.
+4. **A "panic button" network path** that doesn't depend on the system you're updating. Cloudflare's incident response couldn't use Cloudflare.

@@ -1,0 +1,158 @@
+---
+slug: distributed-lock
+title: Distributed Lock
+level: LLD
+difficulty: Intermediate
+tags: [coordination, correctness, consensus]
+prerequisites: [consistent-hashing]
+summary: Mutual exclusion across machines. Easier to get wrong than right. Fencing tokens, lease expiry, and the Redlock debate — the LLD primitive that comes up in every 'avoid double-processing' interview.
+nextLevel:
+  - idempotent-consumer
+  - quorum-math
+---
+
+## The promise
+
+> "Only one of my N workers can hold the lock for key K at any given time."
+
+Sounds like a mutex. Isn't. Distributed mutexes have failure modes mutexes don't:
+
+- The lock holder can crash before releasing.
+- Network partitions can split the lock holder from the lock.
+- Clocks disagree, so "lock expires in 30 seconds" means different things to different nodes.
+- The lock service itself can fail.
+
+Any distributed-lock design must answer: **what happens when the holder is partitioned but still thinks it has the lock?**
+
+## Approach 1 — Redis SET NX with expiry
+
+```
+SET lock:key:123 unique-token NX PX 30000
+```
+
+- `NX`: only set if not exists.
+- `PX 30000`: expire in 30 seconds.
+- `unique-token`: random value, used for safe release.
+
+Release:
+```lua
+-- Lua script, atomic
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+else
+  return 0
+end
+```
+
+Only the token owner can release. Prevents one worker from releasing another's lock after expiry.
+
+**Problem**: single Redis node = single point of failure. If the master fails, the lock is lost.
+
+**Problem 2**: Redis is async-replicated. A lock set on master, master crashes before replicating to a replica, replica promoted — lock is gone. Two workers can now hold "the same" lock.
+
+## Approach 2 — Redlock (Redis author's proposal)
+
+- Run N (usually 5) independent Redis instances.
+- To acquire: try `SET NX` on each. Succeed if majority (3/5) acquired within a bounded time.
+- To release: `DEL` on each.
+
+**Debate**: Martin Kleppmann wrote a famous critique (2016) arguing Redlock is unsafe under network partitions and clock skew. Antirez (Redis author) responded. Both are right, in different senses:
+
+- Redlock is *mostly* correct in healthy networks.
+- It's not strongly consistent in the presence of GC pauses, clock skew, or split-brain.
+
+For critical correctness (financial ledgers, uniqueness invariants) → don't use Redlock. Use ZooKeeper, etcd, or Spanner-backed locks.
+
+For efficiency (avoid double-work, not avoid correctness violations) → Redlock is fine.
+
+## Approach 3 — ZooKeeper/etcd ephemeral node
+
+```
+Create /locks/mykey/n_0000000012  (ephemeral + sequential)
+List children of /locks/mykey
+If my node is the lowest sequence number → I have the lock
+Else: watch the node with the next-lower number; wait
+```
+
+- **Ephemeral**: if the client disconnects, the node vanishes. Auto-release.
+- **Sequential**: monotonic ordering of waiters.
+- **Watches**: no polling.
+
+Correctness depends on ZooKeeper/etcd's consensus (Raft). Partition the holder → ZooKeeper notices via session timeout → ephemeral node deleted → next in line gets the lock.
+
+Latency is higher than Redis (consensus round-trip on acquire). Scales to thousands of locks, not millions.
+
+## Fencing tokens — the safety net
+
+Every lock acquisition returns a monotonic **fencing token**:
+
+```
+Client A acquires: token = 42
+Client A: long GC pause
+Lock expires, Client B acquires: token = 43
+Client B writes to storage with token 43
+Client A wakes up, writes to storage with token 42
+Storage rejects writes with token < latest seen (43) → A's write refused.
+```
+
+The storage layer enforces: "I only accept writes from the holder with the highest-seen token." Kleppmann's argument is that *without* fencing tokens, no distributed lock is safe. With them, you can tolerate a lot more.
+
+Implementable:
+- At the storage level (write operations include the token).
+- At the operation level (external API calls include the token; downstream rejects stale).
+
+Not every system can use fencing tokens — if the protected resource is an external API without a fencing concept, you're stuck.
+
+## Lease-based locking
+
+A **lease** is a time-bounded lock. Holder is told "you own this until time T." After T, the lease expires; holder must renew before T to keep it.
+
+- Renewal is the holder's responsibility. Miss a renewal → lose the lease.
+- The lock service doesn't need to decide "did the holder die?" — it just checks "is the lease past expiry?"
+- Clock-based. Vulnerable to clock skew between lock service and holder.
+
+Leases are the common denominator: Google Chubby, etcd, Consul all use leases. Renewal is the heartbeat.
+
+## Which approach when
+
+| Requirement | Pick |
+|---|---|
+| Efficiency (avoid double-work), fast | Redis SET NX + Lua release |
+| Correctness (uniqueness invariant) | ZooKeeper / etcd + fencing token |
+| Multi-region | Cross-region consensus (Spanner, FoundationDB) or avoid distributed locking |
+| Very short holds (< 1s), many keys | In-memory single-leader lock service |
+| Long holds (minutes to hours) | Leases with explicit renewal |
+
+**Golden rule**: if your correctness depends on the lock, pair it with fencing tokens *and* the protected resource must enforce them.
+
+## Don't lock if you can design around it
+
+- **Leader election + partition by key.** One leader per key range. No lock — only the leader processes that range.
+- **Idempotency.** See [idempotent consumer](/topic/idempotent-consumer). If the operation is idempotent, you don't care if it runs twice.
+- **Optimistic concurrency.** Version numbers on rows; conditional writes. No lock at all.
+- **Serialize via a queue.** Make the critical section single-threaded by routing all work through one actor.
+
+Distributed locks are the last option, not the first.
+
+<ProsCons
+  pros={[
+    "Clear mental model — most engineers know what a mutex is.",
+    "Redis NX + Lua release is 3 lines of code and good enough for efficiency use cases.",
+    "ZooKeeper-style ephemeral nodes give automatic release on holder failure.",
+    "Fencing tokens make locks genuinely safe for critical-path writes.",
+  ]}
+  cons={[
+    "Naive implementations (Redis SETNX without release token) are subtly wrong.",
+    "Network partition + GC pause + expired lease = split-brain writing to the protected resource.",
+    "Lock holder's clock skew is a correctness bug waiting to happen.",
+    "Most distributed-lock use cases are better solved by leader election, idempotency, or optimistic concurrency.",
+  ]}
+  realWorld="Google Chubby is the canonical implementation — most of Google's internal services depend on it. Zookeeper's recipes doc has a canonical distributed-lock implementation that's been copy-pasted into a thousand apps. Shopify's Semian and etcd's clientv3 Mutex are the modern Go/Ruby equivalents. The Kleppmann vs Antirez Redlock debate is required reading before you ship any distributed lock in production."
+/>
+
+## Interview pitfalls
+
+- Reaching for Redlock without acknowledging the debate. Interviewer knows.
+- No release-on-crash story. 'The holder will release it' is fine until the holder dies.
+- No fencing token. If the lock is for correctness, a token at the protected resource is required.
+- Thinking the lock service never fails. Design for the lock service being partitioned too.

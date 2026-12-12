@@ -1,0 +1,64 @@
+---
+slug: database-choice-sql-vs-nosql
+title: Database Choice — SQL vs NoSQL
+level: HLD
+difficulty: Beginner
+tags: [storage, transactions, scaling]
+prerequisites: [cap-theorem, consistency-models]
+summary: Pick by access pattern, not marketing. Most "NoSQL" wins can be had with Postgres.
+nextLevel:
+  - outbox-pattern
+  - idempotent-consumer
+---
+
+## The real question isn't SQL vs NoSQL
+
+It's: *what's my dominant access pattern?* The answers cluster into four buckets, and only one of them is a slam dunk for NoSQL.
+
+| Pattern | Best fit |
+|---|---|
+| Transactional OLTP with joins | Postgres / MySQL |
+| Key-value lookups at huge scale | DynamoDB / Cassandra |
+| Append-mostly time series | ClickHouse / TimescaleDB |
+| Flexible, nested documents | MongoDB / Postgres with JSONB |
+| Full-text search | Elasticsearch / Postgres with trigram |
+| Graph traversals | Neo4j / Postgres with recursive CTEs |
+
+Notice how many rows have Postgres. For most apps under 100k RPS, Postgres is the correct answer — until it isn't.
+
+## Where NoSQL actually wins
+
+- **Horizontal scale beyond a single node without sharding pain.** Dynamo-style systems shard automatically on the partition key.
+- **Predictable single-digit-ms latency at any scale** for key-value access.
+- **Schema flexibility** when the data genuinely doesn't have a fixed shape (event payloads, user-defined fields).
+- **Write throughput** that crosses the single-node ceiling (~50k writes/sec for a tuned Postgres).
+
+## Where NoSQL bites
+
+- **Joins become application code.** Denormalize everything, update in multiple places, hope your [outbox](/topic/outbox-pattern) keeps them in sync.
+- **Transactions are limited** — single-partition or weak cross-partition semantics.
+- **Secondary access patterns need pre-planning** — a global secondary index isn't free.
+- **Operational maturity** is table-stakes for Postgres and painful to replicate elsewhere.
+
+<ProsCons
+  pros={[
+    "SQL: mature tooling, honest transactions, query optimizer earns its keep.",
+    "SQL: can serve 90% of apps — don't underestimate a well-tuned Postgres.",
+    "NoSQL: horizontal scale without a sharding project.",
+    "NoSQL: shape data to read patterns; no impedance mismatch.",
+  ]}
+  cons={[
+    "SQL: vertical scale has a ceiling; sharding is a project, not a config flag.",
+    "SQL: JSONB tempts you to lose your schema discipline.",
+    "NoSQL: you become the query optimizer.",
+    "NoSQL: analytics queries over your data are a separate pipeline.",
+  ]}
+  realWorld="Figma ran a single Postgres instance well past the point sensible people thought possible, then sharded by tenant. The painful lesson: Postgres took them to a $1B+ business before it broke. Discord moved metadata from MongoDB to ScyllaDB when their chat volume hit messaging-at-scale; MongoDB was fine until it wasn't."
+/>
+
+## Interview rubric
+
+1. State the access pattern, then the data shape, then the volume.
+2. Default to Postgres unless the pattern clearly argues otherwise.
+3. If you pick NoSQL, name the partition key and show how your top three queries use it.
+4. Say what you'd do if you needed a second access pattern (GSI, materialized view, CDC pipeline).

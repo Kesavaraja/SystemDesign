@@ -1,0 +1,39 @@
+---
+slug: payments-outage-blast-radius
+title: The payment provider outage
+scenario: Drift's payment provider is down for 40 minutes. Rides can't complete. Design the degradation.
+journeyRef: drift:circuit-breaker
+level: L5
+duration: 45 min
+---
+
+## The setup
+
+It's 7:40 PM on a Monday in Mumbai. Monsoon rain. Drift's payment provider has been returning 504s for the last six minutes. Arjun is on a call with Meera and Ravi — the SRE lead with the colored electrical tape on his MacBook. On the dashboard, booking success is sinking. Driver app crashes are climbing because rides never complete.
+
+Ravi says, quietly: *"We own this failure mode. Design it."*
+
+You have 45 minutes before the provider's ETA to recovery.
+
+## What a strong answer covers
+
+- **Classify what fails.** Three distinct booking flows touch payments: (a) pre-auth at booking start, (b) capture at ride end, (c) refunds/adjustments after ride end. Each has different urgency and different acceptable degradations. Start by naming all three.
+- **Circuit breaker at the payment client.** When failure rate > threshold, open the breaker. Don't just retry into the void — that hurts the provider's recovery and your own thread pool.
+- **Graceful degradation per flow:**
+  - **Pre-auth:** Tolerate short failures. Trust the rider for 24h; retry pre-auth in the background. New riders without history: hold the ride, show status, don't silently fail.
+  - **Capture at ride end:** This is the critical one. The ride is over; the driver needs to be paid. Write an *intent-to-charge* record to Drift's own durable store. Retry against the provider until success. Driver sees the ride as completed; money settles asynchronously.
+  - **Refunds:** Queue, process on recovery. 40 minutes of latency here is acceptable.
+- **Bulkheading.** Each flow has its own connection pool and its own breaker state. A failing refund flow doesn't eat capture's threads.
+- **Communicate the degradation.** Status page updated within 60 seconds. In-app banner: *"Rides complete normally. Payment may take a few extra minutes."* Drivers see this too, with a stronger message.
+- **Idempotency.** When the provider recovers and the retries land, every write needs an idempotency key. Double-charges are worse than delays.
+- **Post-recovery.** Replay the queue, confirm every outstanding intent has reconciled, run an audit. Automate this so the next 40-minute outage doesn't need five engineers.
+
+## Probing questions
+
+- A rider books, the pre-auth fails because the provider is down, you let the ride happen anyway. The rider's card is actually stolen. What's your exposure?
+- Your intent-to-charge store is a DynamoDB table. When the provider recovers, you have 40 minutes of backlog. How do you avoid hammering them with 40,000 retries in 10 seconds?
+- The provider's postmortem reveals they had two outages, not one — a brief recovery in the middle that your retry logic treated as "fixed." How do you handle flap?
+
+## One-line hint
+
+Decide which flows can tolerate delay and which cannot; the first ones queue, the second ones degrade visibly.

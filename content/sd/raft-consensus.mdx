@@ -1,0 +1,71 @@
+---
+slug: raft-consensus
+title: Raft Consensus
+level: SD
+difficulty: Expert
+tags: [consensus, replication, leader-election]
+prerequisites: [quorum-math]
+summary: Paxos you can actually explain. One leader, a replicated log, elections when the leader dies. The protocol every modern control plane uses.
+nextLevel:
+  - event-sourcing
+  - consistent-hashing
+---
+
+## The three subproblems
+
+Raft splits consensus into three named parts. If you can describe each in a sentence, you've got Raft.
+
+1. **Leader election.** Nodes are followers. If none hears from a leader within a randomized timeout, it becomes a candidate, bumps its term, asks for votes. A node votes once per term. Majority wins → leader.
+2. **Log replication.** The leader accepts client writes, appends them to its log, sends `AppendEntries` to followers. An entry is **committed** when a majority has it. Only then is it applied to the state machine.
+3. **Safety.** A node only votes for a candidate whose log is at least as up-to-date as its own. This stops a stale follower from becoming leader and overwriting committed entries.
+
+## The log, in one picture
+
+```
+Leader:    [ t1:x=1 ] [ t1:y=2 ] [ t2:x=3 ] [ t2:y=4* ]
+Follower1: [ t1:x=1 ] [ t1:y=2 ] [ t2:x=3 ] [ t2:y=4* ]
+Follower2: [ t1:x=1 ] [ t1:y=2 ] [ t2:x=3 ]
+                                             ↑
+                                       committed up to here
+                                       (majority = leader + F1)
+```
+
+`t` is the term. `*` means pending (not yet majority). The state machine (the thing you actually want — a KV store, a config) only applies committed entries, in order.
+
+## Elections, timeouts, split votes
+
+- Election timeout is randomized (typically 150–300 ms). Randomization is what prevents perpetual split votes.
+- A term is a monotonic counter. A node seeing a higher term immediately steps down.
+- During an election, writes are unavailable. Modern deployments target < 1 s.
+
+## What Raft is used for
+
+- **etcd** (Kubernetes' control-plane store).
+- **Consul**, **Nomad** (HashiCorp).
+- **CockroachDB** (one Raft group per range).
+- **TiKV** (one Raft group per region).
+- **MongoDB** replica sets (since 4.0; Raft-flavored, not strict).
+- **Kafka** controller quorum (KRaft — replaces Zookeeper).
+
+<ProsCons
+  pros={[
+    "Describable on a whiteboard — the whole reason it exists, as a reaction to Paxos's unreadability.",
+    "Strong consistency: a committed entry will never be lost.",
+    "Automatic failover — if the leader dies, a new one is elected within a second.",
+    "Well-understood correctness — multiple proof-checked implementations exist.",
+  ]}
+  cons={[
+    "Write throughput is bottlenecked by the leader — doesn't scale by adding followers.",
+    "Elections cause unavailability windows, typically < 1 s but visible.",
+    "All writes cross the network twice (leader → followers → leader). Latency floor = 1 RTT.",
+    "Not partition-tolerant for writes: a minority side cannot commit anything.",
+  ]}
+  realWorld="etcd runs a 3- or 5-node Raft group under every Kubernetes cluster on earth. At Google scale (hundreds of thousands of pods), the control plane sustains ~10k writes/sec per etcd cluster — the ceiling is the leader's fsync bandwidth, not Raft itself. When etcd's leader elections cross 1 second, Kubernetes feels it as stale pod states."
+/>
+
+## Interview pitfalls
+
+- Confusing *committed* with *applied*. Committed = in the log of a majority. Applied = run through the state machine. Order matters.
+- Thinking Raft scales reads by adding followers — not without `ReadIndex` or lease reads, which are *optional* Raft extensions, not the core.
+- Forgetting that a Raft group can tolerate `⌊(N-1)/2⌋` failures, same as quorum. Five nodes tolerate two failures, three tolerate one.
+- Reaching for Raft when you have *a lot of data*. Raft replicates a single log — it does not shard. Big systems run many Raft groups.

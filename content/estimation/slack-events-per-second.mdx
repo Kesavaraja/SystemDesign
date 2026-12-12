@@ -1,0 +1,25 @@
+---
+slug: slack-events-per-second
+title: Slack — events per second across all workspaces
+prompt: Slack has ~65M daily active users. Each user triggers ~40 events/day (messages sent, presence updates, typing indicators, reactions). Events must be fanned out to active workspace members. Average workspace has 10 active members simultaneously. Estimate events/sec and fan-out events/sec.
+expectedRange: 200-400k fan-out events/sec peak
+category: qps
+hints:
+  - Events/day / seconds/day → base rate.
+  - Multiply by fan-out factor for broadcast rate.
+---
+
+## Reference working
+
+- Events/day: 65M × 40 = **2.6B user events/day**
+- Average events/sec: 2.6B / 86400 ≈ **~30k events/sec**
+- Peak (3×): **~90k events/sec**
+- Fan-out: each event broadcasts to ~10 recipients → **900k fan-out events/sec at peak**
+- Workspaces: ~2M active workspaces. Per workspace, ~45 events/sec on average at peak.
+
+## What strong answers add
+
+- Typing indicators and presence dominate event count but have tiny payloads (< 100 B) and no persistence. Separate them from messages (which are persistent, 1-5 KB each).
+- Large channels (1k+ members) are a hot-fan-out problem. 99% of channels have < 30 members and are the easy case; the long tail of large broadcast channels drives the hard scaling.
+- Enterprise Grid workspaces have multi-workspace shared channels — events must route across workspace boundaries with permission checks on each edge.
+- Slack's actual peak (e.g., Monday 9am US, or during a global incident when everyone chats) can be 5× normal — plan for it.

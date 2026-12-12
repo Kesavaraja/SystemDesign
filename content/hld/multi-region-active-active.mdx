@@ -1,0 +1,141 @@
+---
+slug: multi-region-active-active
+title: Multi-Region Active-Active
+level: HLD
+difficulty: Expert
+tags: [replication, availability, geo]
+prerequisites: [sharding-strategies]
+summary: Writes accepted in multiple regions simultaneously. Lower latency, higher availability — at the cost of conflict resolution, data regulations, and operational complexity that eats whole engineering years.
+nextLevel:
+  - saga-pattern
+  - change-data-capture
+---
+
+## The three topology choices
+
+| Topology | Writes accepted in | Failover time | Data regulation friendly |
+|---|---|---|---|
+| **Single region** | One | DR restore (hours) | ✅ |
+| **Active-passive** (hot standby) | Primary region | Seconds-minutes | ✅ |
+| **Active-active** | All regions | Zero | ⚠️ (data crosses borders) |
+
+Active-active lowers latency (users write to their nearest region) and improves availability (no region = single point of failure). The cost is conflicting writes.
+
+## The conflict problem
+
+Alice in Virginia writes `user.name = "Alice"`. Bob in Tokyo writes `user.name = "A. Smith"` at the same millisecond. Both regions commit. Replication kicks in. Now what?
+
+Options:
+1. **Last-writer-wins by timestamp.** Loses data silently. Clock-skew-vulnerable.
+2. **Return conflicts to the application.** Application decides — merge logic lives in business code.
+3. **CRDT.** Data types designed to converge. Counters, sets, text — each has a CRDT shape. Can't CRDT all data.
+4. **Serialize via a coordinator.** One region is authoritative per key. Not really active-active anymore.
+
+No general solution. Each data model picks its approach.
+
+## Strategies by data model
+
+### Shard by region (partition the keyspace)
+
+Each region owns a subset of keys. Writes for `user_id: 42` always go to its home region. Reads can be local-with-replication-lag.
+
+- Simplest active-active. Users rarely move between regions, so most writes are local.
+- Breaks when a user travels — write latency spikes to the home region.
+- "Follow-the-sun" (daily reassignment) is possible but hard.
+
+### Replicate everything, LWW (DynamoDB Global Tables)
+
+Every region has every key. Conflicts resolved by last-write-wins with vector clocks or HLC.
+
+- Simple to operate; DynamoDB does it managed.
+- Loses writes on conflict. Usually fine for user profiles, not for financial records.
+
+### Replicate everything, application resolution (Cassandra)
+
+Same as above but the application reads both versions and decides.
+
+- Handles complex conflicts. Shopping cart union, counter sum, "latest comment wins."
+- Requires every service to understand conflict semantics.
+
+### Multi-master with consensus (CockroachDB, Spanner)
+
+One Raft/Paxos group per key range, across regions. Writes require consensus across regions.
+
+- Strongly consistent across regions.
+- Write latency = cross-region RTT (tens to hundreds of ms per write).
+- Scales well for read-heavy, write-moderate workloads. Breaks for write-heavy with tight latency budgets.
+
+### CRDT-based (Riak, Redis CRDB, Fluvio)
+
+Data structures designed to merge commutatively.
+
+- Elegant for compatible types.
+- Doesn't cover everything — try to CRDT a relational schema and you'll struggle.
+
+## Latency math
+
+Region | Pacific coast (US-West) | Virginia (US-East) | Frankfurt (EU) | Tokyo (JP)
+---|---|---|---|---
+US-West | 0 | 70ms | 150ms | 110ms
+US-East | 70ms | 0 | 80ms | 170ms
+EU | 150ms | 80ms | 0 | 230ms
+Tokyo | 110ms | 170ms | 230ms | 0
+
+- Same-region writes: < 10ms.
+- Cross-region sync writes: 70-230ms per hop.
+- Three-region consensus: ≥ 150ms per write (two slowest regions must agree).
+
+If your p99 write budget is 50ms, cross-region consensus is dead on arrival.
+
+## Failure modes unique to multi-region
+
+- **Split brain on partition.** Transatlantic cable is cut. Both sides keep writing. On reconnect, conflict resolution must handle hours of divergence.
+- **Replication lag spikes.** Normal lag 100ms; during a backfill or a large transaction, lag jumps to minutes. Reads see "stale" data for longer than usual.
+- **Region-level outages.** Not just hardware — an entire AWS region can go dark. Multi-region is why. But if your app depends on a region-local service (say, a payment gateway), multi-region doesn't save you.
+- **Cross-region traffic cost.** Egress between regions is expensive. Replicating 1 TB/day cross-region can be $10k+/month.
+
+## Data residency rules
+
+GDPR, CCPA, India DPDP, China PIPL — regulations now require certain data to stay in certain regions. Active-active globally conflicts with "EU user data stays in EU."
+
+Solutions:
+- **Pin by region**: user data for EU citizens lives only in EU region. Not active-active for that user.
+- **Sharded active-active**: the EU partition is active-active within EU regions only.
+- **Row-level residency**: metadata about where each row can live; replication respects.
+
+Cross-border data transfer requires explicit legal basis (Standard Contractual Clauses, adequacy decisions). Not a lightweight add-on.
+
+## When to adopt active-active
+
+- **99.95%+ availability target** with the budget to pay for it. Multi-region is one of the few levers.
+- **Global users with latency sensitivity**. Chat, gaming, e-commerce where ms matter.
+- **Compliance diversity**: multiple regions with different rules you need to serve independently.
+- **You've already saturated single-region scaling**. Not a premature optimization.
+
+When not:
+- You have a small user base and a tight budget. One region + good DR is cheaper and simpler.
+- Your writes require strong consistency. Multi-region consensus is slow; multi-region eventual is incorrect.
+- You can't afford the engineering overhead. Multi-region doubles the operational surface area minimum.
+
+<ProsCons
+  pros={[
+    "No region = single point of failure; survives entire AWS/GCP region outages.",
+    "Reads and writes close to users dramatically reduce latency.",
+    "Enables geo-distributed teams, data residency compliance, follow-the-sun ops.",
+    "Elastic: add a region to serve a new market without rearchitecting.",
+  ]}
+  cons={[
+    "Conflict resolution is unavoidable; no general solution works for all data.",
+    "Cross-region replication costs scale with data volume — thousands per month easily.",
+    "Operational complexity multiplies: monitoring, deploys, incident response all N×.",
+    "Data residency rules make 'replicate everywhere' legally impossible for user data.",
+  ]}
+  realWorld="DynamoDB Global Tables ships multi-region active-active behind a managed-service abstraction — the LWW tradeoffs are visible when you dig in. CockroachDB and YugaByte offer multi-region with strong consistency at the cost of write latency. Netflix runs active-active across three AWS regions using Cassandra with application-level conflict handling. Gmail and Google Docs run multi-region with Spanner backing — the TrueTime story was built for exactly this."
+/>
+
+## Interview pitfalls
+
+- Suggesting active-active for small-scale systems. The complexity dwarfs the benefit.
+- No conflict story. 'Two regions write the same key' is a design question, not an oversight.
+- Ignoring the regulatory angle. GDPR alone changes multi-region design meaningfully.
+- Assuming cross-region replication is free. It's not — latency, cost, and complexity all grow.

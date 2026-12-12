@@ -1,0 +1,136 @@
+---
+slug: design-task-scheduler
+title: Design a distributed task scheduler
+prompt: Design a system that runs scheduled tasks reliably. Users define cron jobs or one-off tasks with payloads, the system runs them at the specified time (once each), handles failures with retries, scales to millions of scheduled tasks and millions of executions per minute. Think AWS EventBridge, Google Cloud Scheduler, or Temporal.
+summary: Scheduler state, worker pool, exactly-once execution, visibility into stuck tasks. The hidden complexity is all in 'once-and-only-once.'
+references:
+  - idempotent-consumer
+  - outbox-pattern
+  - saga-pattern
+  - sharding-strategies
+rubric:
+  - Separated the scheduler (decides what to run) from workers (execute tasks).
+  - Addressed exactly-once vs at-least-once + idempotent workers.
+  - Sharded tasks for scale and discussed hot cron time (0:00 UTC) handling.
+  - Handled retries with exponential backoff and a dead-letter queue.
+  - Designed a visibility layer (list in-flight tasks, cancel a run).
+  - Named the storage — task definitions, run history, locks.
+---
+
+## Numbers first
+
+- 100M scheduled tasks across users.
+- Peak execution rate: 10M/min = **~170k executions/sec**.
+- Cron skew: everyone sets `0 0 * * *` (midnight UTC) — expect 10× normal rate at the top of every hour.
+
+The scheduler itself is light; the scale is in the execution and state tracking.
+
+## Architecture
+
+```
+┌──────────────┐     ┌──────────────────┐     ┌────────────────┐
+│ API / UI     │────►│ Task definitions │     │ Execution log  │
+│              │     │ (sharded DB)     │     │ (append-only)  │
+└──────────────┘     └────────┬─────────┘     └────────▲───────┘
+                              │                        │
+                              ▼                        │
+                     ┌──────────────────┐              │
+                     │ Scheduler tick    │   enqueues  │
+                     │ (every second,    │─────────────┤
+                     │  sharded by hash) │             │
+                     └────────┬──────────┘             │
+                              ▼                        │
+                     ┌──────────────────┐              │
+                     │ Ready queue       │              │
+                     │ (Kafka, SQS, etc) │              │
+                     └────────┬──────────┘              │
+                              ▼                        │
+                     ┌──────────────────┐   writes     │
+                     │ Worker pool       │──────────────┘
+                     │ (stateless,       │
+                     │  auto-scaled)     │
+                     └──────────────────┘
+```
+
+Three independent scaling axes:
+- **Scheduler** — ticks once per second per shard, finds tasks whose `next_run_at ≤ now`, enqueues them.
+- **Queue** — buffer between scheduler and workers; absorbs cron-skew spikes.
+- **Workers** — stateless, pull from queue, run tasks, write results.
+
+## Task state machine
+
+```
+PENDING → SCHEDULED → RUNNING → SUCCESS
+                        │
+                        ├─► FAILED (retriable) → PENDING_RETRY → SCHEDULED
+                        │
+                        └─► FAILED (terminal) → DEAD_LETTER
+```
+
+Each transition is a transactional write. The task's row includes `(status, next_run_at, attempt_number, last_error)`.
+
+## Scheduler scaling
+
+A naive scheduler is `SELECT * FROM tasks WHERE next_run_at ≤ now()`. At 100M tasks this is a full scan.
+
+- **Shard by hash(task_id)** across N scheduler shards. Each shard owns 1/N of tasks.
+- **Partitioned index on `next_run_at`** within each shard — bucketed by minute.
+- **Lock per shard** — a lease (via etcd/Zookeeper) so only one scheduler instance per shard runs at a time.
+
+## Exactly-once execution
+
+The hard part. Three layers:
+
+1. **Scheduler dedup.** After enqueueing a task, mark it `SCHEDULED` in the same transaction. The next tick skips already-scheduled ones. Prevents double-enqueueing from a scheduler restart.
+2. **Queue at-least-once.** Kafka/SQS can deliver duplicates. Workers must handle this via [idempotent consumer](/topic/idempotent-consumer) — dedupe by `(task_id, scheduled_at)` in a store with TTL.
+3. **Worker idempotency contract.** The user's code is called with an idempotency key. If the user's handler is also idempotent, duplicate deliveries have no effect.
+
+"Exactly once" at the system level is really "at least once + idempotent user code."
+
+## Cron skew
+
+Everyone writes `0 0 * * *`. At 00:00:00 UTC, you've got 10× load for 5 seconds.
+
+Fixes:
+- **Jitter** — `next_run_at = cron_time + random(0, 30s)`. Flatten the spike.
+- **Soft deadline** — if a task is more than N minutes late, still run it, and alert the user. Don't drop.
+- **Backpressure** — if the queue is backed up, the scheduler slows down enqueueing (prioritizing by task importance).
+
+## Retries
+
+Exponential backoff with jitter:
+
+```
+delay_s = min(max_delay, base * 2^attempt + rand(0, jitter))
+```
+
+Typical: base=1s, max=1h, attempts=5. After 5 failures → dead-letter queue + alert.
+
+Not every error is retryable. Classify at the worker:
+- **Transient** (network error, 503) → retry.
+- **Permanent** (bad payload, 400) → fail immediately, no retry.
+- **Rate-limited** (429 with `Retry-After`) → schedule exactly when told.
+
+## Visibility and control
+
+Users need to:
+- List upcoming runs.
+- See history of past runs (success/failure, duration, logs).
+- Cancel a pending run.
+- Manually trigger a run.
+
+A separate query API over the run-history table. Log data should go to a cheap log store (ClickHouse, BigQuery), not the primary task DB.
+
+## What I'd flag as risks
+
+- **Scheduler clock drift.** If one shard's clock is 5s ahead, it fires early. Use monotonic time + NTP sync; reject scheduled times that are too far in the past at tick time.
+- **Long-running tasks.** A 1-hour task blocks a worker. Cap task duration; use [sagas](/topic/saga-pattern) for genuinely long workflows.
+- **Hot users.** One user with 1M tasks/min. Per-user rate limit + separate queue partition.
+- **Lost tasks after worker crash.** The queue redelivers after visibility timeout — workers must heartbeat during long runs or lose the lease.
+
+## Interview pitfalls
+
+- 'We'll run a cron every minute that queries the DB.' Works for 1k tasks. Doesn't scale to 100M.
+- Assuming the queue gives exactly-once. It doesn't.
+- No dead-letter queue. A buggy worker will eat the retry budget of every task on earth.
+- No idempotency on the worker side. The scheduler can double-fire; design for it.
