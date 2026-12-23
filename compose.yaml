@@ -1,0 +1,19 @@
+services:
+  design-ladder:
+    build: .
+    image: design-ladder
+    container_name: design-ladder
+    ports:
+      # Only this computer can open it. The app needs localhost (or HTTPS) to work fully.
+      - "127.0.0.1:${PORT:-8080}:8080"
+    # Limits. It normally uses far less.
+    mem_limit: 32m
+    cpus: 0.5
+    pids_limit: 16
+    # It only serves files, so it needs no write access and no privileges.
+    read_only: true
+    tmpfs:
+      - /tmp:size=4m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true

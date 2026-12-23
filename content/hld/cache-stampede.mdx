@@ -60,10 +60,10 @@ No request ever waits for a recompute. The downside: everyone sees a value up to
 A probability-based variant of early refresh. Each request's chance of triggering a refresh grows as the key ages:
 
 ```
-should_refresh = (now - computed_at) × β × ln(random()) ≥ -ttl_remaining
+should_refresh = now - recompute_time × β × ln(random()) ≥ expires_at
 ```
 
-Where β is a tuning parameter (higher = earlier refresh). Over the key's lifetime exactly one request (on average) triggers the recompute — no lock needed. Elegant, widely used in Redis libraries and the Memcached community.
+`ln(random())` is negative, so this adds a random head start to the current time. Slow recomputes get a bigger head start. β is a tuning parameter (higher = earlier refresh). Over the key's lifetime exactly one request (on average) triggers the recompute — no lock needed. Elegant, widely used in Redis libraries and the Memcached community.
 
 ## Fix 4: Jitter the TTL
 

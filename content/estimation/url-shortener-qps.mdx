@@ -2,7 +2,7 @@
 slug: url-shortener-qps
 title: URL shortener — peak redirect QPS
 prompt: A URL shortener serves 100M redirects per day on average. Traffic is 50:1 read-to-write. Estimate peak redirect QPS. Then estimate the cache size needed to hold the top 1% hot URLs covering 99% of traffic, assuming each cache entry is ~200 bytes.
-expectedRange: Peak QPS 3k-6k, cache 2-20 GB
+expectedRange: Peak QPS 2.3k-6k, cache 2-20 GB
 category: throughput+storage
 hints:
   - Average QPS is simple division. Peak is 2–3× average.

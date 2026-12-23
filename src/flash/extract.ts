@@ -1,8 +1,9 @@
 import { parseMdxBody } from '../book/parse'
 import { getJourney, getRawTopicSource, getTopic, journeyParts, topics } from '../content'
 import type { Difficulty, Level } from '../types'
+import type { MistakeFlashcard } from './mistakes'
 
-export type FlashcardKind = 'topic' | 'journey'
+export type FlashcardKind = Flashcard['kind']
 
 export interface TopicFlashcard {
   kind: 'topic'
@@ -35,7 +36,7 @@ export interface JourneyFlashcard {
   topics: JourneyFlashcardTopicRef[]
 }
 
-export type Flashcard = TopicFlashcard | JourneyFlashcard
+export type Flashcard = TopicFlashcard | JourneyFlashcard | MistakeFlashcard
 
 function cardsForTopic(
   slug: string,

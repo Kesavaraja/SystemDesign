@@ -143,7 +143,7 @@ A trie-like structure that also stores a value per key, with extreme compression
 
 ### Autocomplete
 
-Type "san" → suggestions "sandwich," "sandbox," "sanford." Trie walked to "san," then enumerate all terminal descendants.
+Type "san" → suggestions "sandwich," "sandbox," "sanford." Trie walked to "san," then enumerate all terminal descendants. For short prefixes that is millions of words, so real systems store the top 10 suggestions at each node and refresh them in batches.
 
 Google's search autocomplete, address autocomplete, every IDE's symbol completion — all trie-shaped at the index layer.
 

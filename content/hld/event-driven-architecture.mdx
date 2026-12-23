@@ -48,11 +48,11 @@ Events are facts in past tense: *OrderPlaced*, *PaymentCaptured*, *UserDeleted*.
 
 ## Design decisions you must make
 
-1. **Broker:** Kafka (durable, replay) vs. SQS/Pub-Sub (managed, no replay) vs. in-memory (NATS). Pick based on retention and replay needs.
+1. **Broker:** Kafka (durable, replay) vs. SQS (managed, no replay) vs. in-memory (NATS). Pick based on retention and replay needs.
 2. **Delivery semantics:** at-most-once (cheap, lossy), at-least-once (default — pair with [idempotent consumers](/topic/idempotent-consumer)), "exactly-once" (vendor-specific sleight of hand).
 3. **Ordering:** none, per-partition, or global. Each costs latency.
 4. **Schema contract:** Avro / Protobuf with a schema registry if you expect multiple consumers. JSON if you expect one.
-5. **Poison messages:** every consumer needs a [dead-letter queue](/topic/rate-limiter-token-bucket) policy and manual replay tools.
+5. **Poison messages:** every consumer needs a [dead-letter queue](/topic/message-broker-comparison) policy and manual replay tools.
 
 ## The failure mode to rehearse
 

@@ -15,6 +15,7 @@ rubric:
   - Handled conflicts with last-writer-wins + explicit conflict copies.
   - Mentioned a notification service for push updates (not polling).
   - Addressed the mobile offline + queued-edits case.
+rubricSkills: [decomposition, data, merkle-tree, vector-clocks, real-time-delivery-patterns, idempotent-consumer]
 ---
 
 ## Numbers first
@@ -89,7 +90,7 @@ Two users on two devices edit the same file offline. Both reconnect.
 Options:
 - **Last-writer-wins by timestamp.** Loses data.
 - **Conflict copy.** Keep both: `file.pdf` and `file (conflicted copy from phone).pdf`. The user resolves. Dropbox's choice. Not elegant, but never loses data.
-- **CRDT merge.** Works for text (Figma, Notion). Doesn't work for binary files.
+- **CRDT merge.** Works for text (with libraries such as Yjs or Automerge). Doesn't work for binary files.
 
 **Vector clocks** or **version vectors** per file help detect concurrent edits (vs linear ones) — essential input for the conflict decision.
 

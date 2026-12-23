@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
+    "test": "node --test src/evaluate/*.test.ts",
     "preview": "vite preview",
     "gen:og": "node scripts/gen-og.mjs",
     "check:content": "node scripts/check-integrity.mjs",

@@ -1,15 +1,10 @@
 import {
-  AlertTriangle,
-  BookMarked,
   BookOpen,
-  Calculator,
   Layers,
   Moon,
-  Repeat,
   Search,
   Settings as SettingsIcon,
   Sun,
-  Timer,
 } from 'lucide-react'
 import { useState } from 'react'
 import { Link, NavLink, Outlet } from 'react-router-dom'
@@ -48,55 +43,18 @@ function ThemeButton() {
 
 export function Layout() {
   const linkCls = ({ isActive }: { isActive: boolean }) =>
-    `rounded-md px-3 py-1.5 text-sm font-medium transition ${
+    `whitespace-nowrap rounded-md px-3 py-1.5 text-sm font-medium transition ${
       isActive ? 'bg-accentSoft text-text' : 'text-muted hover:text-text'
     }`
 
   return (
     <div className="flex min-h-full flex-col">
       <header className="sticky top-0 z-20 border-b border-border/40 bg-bg/80 backdrop-blur">
-        <div className="mx-auto flex max-w-6xl items-center gap-6 px-5 py-3">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-6 px-5 py-3">
           <Link to="/" className="flex items-center gap-2 font-semibold text-text no-underline hover:no-underline">
             <Layers size={20} className="text-accent" />
             <span>Design Ladder</span>
           </Link>
-          <nav className="hidden flex-1 items-center gap-1 lg:flex">
-            <NavLink to="/start" className={linkCls}>
-              Start
-            </NavLink>
-            <NavLink to="/curriculum" className={linkCls}>
-              Curriculum
-            </NavLink>
-            <NavLink to="/flash" className={linkCls}>
-              <Repeat size={14} className="mr-1 inline" />
-              Flashcards
-            </NavLink>
-            <NavLink to="/estimate" className={linkCls}>
-              <Calculator size={14} className="mr-1 inline" />
-              Estimation
-            </NavLink>
-            <NavLink to="/interview" className={linkCls}>
-              Interviews
-            </NavLink>
-            <NavLink to="/mock" className={linkCls}>
-              <Timer size={14} className="mr-1 inline" />
-              Mock
-            </NavLink>
-            <NavLink to="/stories" className={linkCls}>
-              <AlertTriangle size={14} className="mr-1 inline" />
-              War stories
-            </NavLink>
-            <NavLink to="/journeys" className={linkCls}>
-              <BookMarked size={14} className="mr-1 inline" />
-              Journeys
-            </NavLink>
-            <NavLink to="/tutor" className={linkCls}>
-              Tutor
-            </NavLink>
-            <NavLink to="/book" className={linkCls}>
-              Book
-            </NavLink>
-          </nav>
           <div className="flex items-center gap-2">
             <SearchButton />
             <Link to="/book" className="btn-primary hidden sm:inline-flex">
@@ -109,38 +67,43 @@ export function Layout() {
             <ThemeButton />
           </div>
         </div>
-        <nav className="flex gap-1 overflow-x-auto border-t border-border/40 px-5 py-2 lg:hidden">
-          <NavLink to="/start" className={linkCls}>
-            Start
-          </NavLink>
-          <NavLink to="/curriculum" className={linkCls}>
-            Curriculum
-          </NavLink>
-          <NavLink to="/flash" className={linkCls}>
-            Flash
-          </NavLink>
-          <NavLink to="/estimate" className={linkCls}>
-            Estimate
-          </NavLink>
-          <NavLink to="/interview" className={linkCls}>
-            Interviews
-          </NavLink>
-          <NavLink to="/mock" className={linkCls}>
-            Mock
-          </NavLink>
-          <NavLink to="/stories" className={linkCls}>
-            Stories
-          </NavLink>
-          <NavLink to="/journeys" className={linkCls}>
-            Journeys
-          </NavLink>
-          <NavLink to="/tutor" className={linkCls}>
-            Tutor
-          </NavLink>
-          <NavLink to="/book" className={linkCls}>
-            Book
-          </NavLink>
-        </nav>
+        <div className="border-t border-border/40">
+          <nav className="mx-auto flex max-w-6xl gap-1 overflow-x-auto px-2 py-2">
+            <NavLink to="/start" className={linkCls}>
+              Start
+            </NavLink>
+            <NavLink to="/curriculum" className={linkCls}>
+              Curriculum
+            </NavLink>
+            <NavLink to="/evaluate" className={linkCls}>
+              Evaluate
+            </NavLink>
+            <NavLink to="/flash" className={linkCls}>
+              Flashcards
+            </NavLink>
+            <NavLink to="/estimate" className={linkCls}>
+              Estimation
+            </NavLink>
+            <NavLink to="/interview" className={linkCls}>
+              Interviews
+            </NavLink>
+            <NavLink to="/mock" className={linkCls}>
+              Mock
+            </NavLink>
+            <NavLink to="/stories" className={linkCls}>
+              War stories
+            </NavLink>
+            <NavLink to="/journeys" className={linkCls}>
+              Journeys
+            </NavLink>
+            <NavLink to="/tutor" className={linkCls}>
+              Tutor
+            </NavLink>
+            <NavLink to="/book" className={linkCls}>
+              Book
+            </NavLink>
+          </nav>
+        </div>
       </header>
 
       <main className="mx-auto w-full max-w-6xl flex-1 px-5 py-8">

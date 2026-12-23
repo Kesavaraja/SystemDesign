@@ -117,7 +117,7 @@ Every commit's SHA is a Merkle root over the commit tree (commit → root tree �
 
 Bitcoin, Ethereum, and every cryptocurrency: the block header contains a Merkle root over transactions. Light clients can verify "this transaction is in this block" with a proof the size of `log N` hashes, without downloading the full block.
 
-### Cassandra, DynamoDB, Riak — anti-entropy
+### Cassandra, Riak, the original Dynamo — anti-entropy
 
 Replicas periodically compare Merkle trees of their data ranges. Only diverging ranges get full data compared and repaired. Essential for the "eventually consistent" guarantee.
 
@@ -127,7 +127,7 @@ Content-addressable storage uses Merkle trees to deduplicate and verify integrit
 
 ### Certificate Transparency
 
-Every TLS certificate issued is appended to a public Merkle log. Anyone can prove a certificate is (or isn't) in the log.
+Publicly trusted TLS certificates are appended to public Merkle logs. A log can prove that a certificate is in it, and that it has only ever been added to. It cannot prove that a certificate is missing, so monitors read the whole log to spot certificates they did not expect.
 
 ## Variants
 
@@ -159,7 +159,7 @@ The tree itself is small code; the surrounding system is where the complexity li
 ## Common pitfalls
 
 - **Second preimage attack**: in a naive Merkle tree, intermediate nodes and leaves have the same hash format. An attacker can present an intermediate node as if it were a leaf. Fix: prefix each type (`0x00` for leaves, `0x01` for internal). Bitcoin got this wrong initially.
-- **Unbalanced trees**: odd leaves at a level — duplicate the last one, or handle specially. Choose and stick with it.
+- **Unbalanced trees**: odd leaves at a level — duplicate the last one, or handle specially. Duplicating has a trap: `[a, b, c]` and `[a, b, c, c]` get the same root, which was a real Bitcoin bug (CVE-2012-2459). Store the number of leaves next to the root.
 - **Hash choice**: SHA-256 or BLAKE2. MD5 and SHA-1 are broken. Weak hashes let an attacker forge Merkle proofs.
 - **No proof-of-non-membership** in basic trees. Need sorted leaves or a sparse tree variant.
 

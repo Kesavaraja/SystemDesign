@@ -21,4 +21,4 @@ hints:
 - Add 3× replication for durability: physical × 3 = **~75 EB** of raw disk.
 - Erasure coding (10+4) brings replication overhead down from 3× to ~1.4×, saving 50% of disk — the major storage economics lever at this scale.
 - Hot vs cold tiering: 95% of chunks are never accessed after 30 days. Move to lower-cost storage (S3 Glacier Deep Archive at 1/10 the cost) — cuts the bill in half again.
-- Chunk-level dedup requires the content-addressing index, which at 35 EB / 4 MB = **~8 billion unique chunks**. The dedup index itself is a hundreds-of-GB B-tree sharded by hash prefix.
+- Chunk-level dedup requires the content-addressing index, which at 35 EB / 4 MB = **~9 trillion chunks** before deduplication and ~6 trillion after. The dedup index itself is hundreds of TB, sharded by hash prefix.

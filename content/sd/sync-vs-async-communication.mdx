@@ -12,7 +12,7 @@ nextLevel:
 
 ## The core distinction
 
-- **Synchronous:** caller waits for a response. The two services share an availability budget — if the callee is down, the caller is effectively down too.
+- **Synchronous:** caller waits for a response. The two services share an availability budget — if the callee is down, the caller is effectively down too. Availabilities multiply: three services at 99.9%, all needed, give 0.999³ ≈ 99.7%.
 - **Asynchronous:** caller fires a message and moves on. The two services share a *semantic* contract — the message, its ordering guarantees, and its delivery guarantees.
 
 Neither is universally better. They trade different problems.

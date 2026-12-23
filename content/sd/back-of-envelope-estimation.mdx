@@ -1,0 +1,88 @@
+---
+slug: back-of-envelope-estimation
+title: Back-of-Envelope Estimation
+level: SD
+difficulty: Beginner
+tags: [capacity, estimation, mental-models]
+summary: Users to requests per second in four steps. The sum you do before drawing any boxes, because it tells you which boxes you need.
+nextLevel:
+  - storage-and-bandwidth-estimation
+  - server-and-memory-sizing
+---
+
+## What the numbers are for
+
+An estimate is not there to be exact. It is there to rule designs out. At 50 requests per second one database is plenty. At 50,000 it usually is not. You only need to know which of those worlds you are in, so being within a factor of two is a good answer.
+
+Do the sums before the diagram. If you draw first, you will defend the drawing.
+
+## The four steps
+
+1. **Users per day.** Take the daily active users, not the registered ones. If you are only given monthly users, assume 20-50% of them show up on a given day and say so.
+2. **Actions per user per day.** Count each kind separately: posts, feed opens, searches.
+3. **Average per second.** Multiply, then divide by 86,400 seconds.
+4. **Peak per second.** Multiply the average by 2-3 for a global product, and more for one whose users share a time zone or an event.
+
+> requests per second = daily users × actions per user ÷ 86,400
+
+## The shortcut worth memorising
+
+A day has 86,400 seconds. Round it to 100,000 and the division becomes moving a decimal point.
+
+| Per day | Average per second |
+|---|---|
+| 1 million | ~12 |
+| 10 million | ~120 |
+| 100 million | ~1,200 |
+| 1 billion | ~12,000 |
+
+If you divide by 100,000 your answer comes out about 14% low. That is well inside the error of your assumptions.
+
+## Worked example: a photo app
+
+*20 million daily users. Each opens the feed 10 times and posts once every 5 days.*
+
+- **Reads:** 20M × 10 = 200M per day. ÷ 86,400 ≈ **2,300 per second**. Peak at 3× ≈ **7,000**.
+- **Writes:** 20M ÷ 5 = 4M per day. ÷ 86,400 ≈ **46 per second**. Peak at 3× ≈ **140**.
+- **Read/write ratio:** 200M ÷ 4M = **50:1**.
+
+Now read the result. Writes are tiny, so one primary database can take them. Reads are 50 times larger, so the design is about caching and replicas. You learned that before drawing anything.
+
+## One user action is not one request
+
+Opening a feed may trigger one API call, 20 image downloads and three calls between services. Say which layer you are estimating:
+
+- **Edge:** every image and script. The CDN absorbs most of it.
+- **API:** what your servers see.
+- **Database:** what is left after the cache. At a 95% hit rate, 7,000 reads become 350.
+
+## Average, peak and spike
+
+- **Average** sizes storage and cost.
+- **Peak** sizes servers. It happens every day.
+- **Spike** is a launch or a final whistle, and can be 10× or more. Handle it with queues, load shedding and pre-warmed capacity, not by running that many servers all year.
+
+<ProsCons
+  pros={[
+    "Rules out designs in two minutes, before you have invested in one.",
+    "Exposes the read/write ratio, which decides most of the architecture.",
+    "Makes your assumptions visible, so they can be corrected early.",
+  ]}
+  cons={[
+    "Only as good as the usage assumption; actions per user is usually the weakest number.",
+    "Averages hide skew: one celebrity or one tenant can dominate.",
+    "Easy to overdo. Three significant figures are a waste of interview time.",
+  ]}
+/>
+
+## In an interview
+
+- State the assumption, then the sum: "Say 20 million daily users opening the feed ten times."
+- Round hard. 86,400 becomes 100,000 and 2,314 becomes 2,300.
+- End with what it means: "So this is read-heavy, and the database needs a cache in front."
+
+## Interview pitfalls
+
+- Using registered users instead of daily active users.
+- Giving only the average. Systems fall over at the peak.
+- Doing the sums and never mentioning them again. Each number should justify a box.

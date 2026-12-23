@@ -2,7 +2,7 @@
 slug: twitter-fanout
 title: Twitter home-feed fan-out writes
 prompt: Twitter has 300M DAU. Average user follows 200 accounts and is followed by 200. Average user tweets 1 time per day. Fan-out on write — every tweet lands in each follower's materialized timeline. Estimate peak timeline writes per second.
-expectedRange: 2M-10M writes/sec peak
+expectedRange: 1.4M-2.1M writes/sec peak for average users
 category: throughput
 hints:
   - Daily tweets × average follower count = daily timeline writes.

@@ -41,7 +41,7 @@ Operational cost is real: Zookeeper (or KRaft now), partition rebalancing, consu
 **The default for AWS-native work queues.**
 
 - **Shape**: distributed queue. Pull-based. One message = one job.
-- **Ordering**: FIFO queues (lower throughput cap, 3000 msg/sec) or Standard queues (no ordering, higher throughput).
+- **Ordering**: FIFO queues or Standard queues (no ordering, higher throughput). FIFO handles 300 requests/sec per API action, or 3,000 messages/sec in batches. High-throughput mode raises that to as much as 700,000 messages/sec in batches, in the largest regions.
 - **Retention**: 4 days default, 14 days max. Not a stream.
 - **Delivery**: at-least-once; FIFO offers "exactly once" via deduplication IDs.
 - **Dead-letter queue (DLQ)**: built in. After N receives, message moves to DLQ.

@@ -87,7 +87,7 @@ Workflows run for days or months. Your code changes meanwhile. The engine has to
 
 Two strategies:
 - **Version marker in the workflow**: `if (versionCheck(1)) { ... new path ... } else { ... old path ... }`. Old executions follow old path; new start with new.
-- **Sticky queues / per-version workers**: a workflow sticks to the worker version that started it.
+- **Per-version workers**: a workflow sticks to the worker version that started it.
 
 Versioning is the hardest part of workflow engines in practice.
 
@@ -148,7 +148,7 @@ For small teams, AWS Step Functions is often the pragmatic choice despite its li
 
 ## Common failure modes
 
-- **Workflow determinism broken**: using `Math.random()` or `Date.now()` directly inside workflow code. Replay returns different values; execution diverges. Engines provide sanctioned APIs for non-determinism.
+- **Workflow determinism broken**: using `Math.random()` or `Date.now()` directly inside workflow code. In most SDKs, replay returns different values and execution diverges. Temporal's TypeScript SDK replaces both with safe versions. Engines provide sanctioned APIs for non-determinism.
 - **Long-running activities blocking workers**: an activity that takes hours ties up a worker thread. Use heartbeats + separate worker pool for long activities.
 - **Signal explosion**: millions of workflows waiting for signals = memory pressure. Partition workflows by concern.
 - **Workflow history too large**: an infinite loop in a workflow fills history until the engine refuses. Continue-as-new (restart with a fresh history) is the escape hatch.

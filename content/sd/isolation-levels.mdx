@@ -30,7 +30,7 @@ Each level permits fewer anomalies at the cost of more locking, more rollback, o
 - **Non-repeatable read.** T1 reads a row. T2 commits an update. T1 re-reads the row, gets a different value. The row changed mid-transaction.
 - **Phantom read.** T1 runs `SELECT * WHERE age > 18`, gets 5 rows. T2 inserts a matching row and commits. T1 re-runs the query, gets 6 rows. The result set changed mid-transaction.
 - **Write skew** (not in the standard, matters in practice). T1 reads value X, T2 reads value X concurrently. Each decides what to write *based on X*. Both commit. The combined effect violates an invariant neither one checked for.
-- **Lost update.** T1 reads balance=100, computes 100+50=150. T2 reads balance=100, computes 100-20=80. Last writer wins, one update lost.
+- **Lost update.** T1 reads balance=100, computes 100+50=150. T2 reads balance=100, computes 100-20=80. Last writer wins, one update lost. The simplest fix is one atomic statement: `UPDATE accounts SET balance = balance + 50`.
 
 ## What databases actually do
 
@@ -39,16 +39,16 @@ The standard is an abstraction. Real databases ship the levels as names but impl
 | DB | Default | What its "Repeatable Read" actually gives |
 |---|---|---|
 | **Postgres** | Read Committed | Snapshot isolation (stronger than standard RR) |
-| **MySQL InnoDB** | Repeatable Read | Snapshot isolation + gap locks → prevents phantoms |
+| **MySQL InnoDB** | Repeatable Read | Snapshot reads + gap locks; still allows lost updates |
 | **Oracle** | Read Committed | Only read-committed; no "repeatable read" |
-| **SQL Server** | Read Committed | Snapshot available via READ_COMMITTED_SNAPSHOT |
+| **SQL Server** | Read Committed | Locking; true snapshots need ALLOW_SNAPSHOT_ISOLATION |
 | **Spanner** | Serializable (external) | TrueTime-based linearizable serializable |
 
 The practical implication: calling an isolation level by name does not tell you what anomalies it prevents. You need to know the engine.
 
 ## Snapshot isolation — the one most systems actually give you
 
-Postgres, Oracle, MySQL (InnoDB) default to snapshot isolation (SI) in practice, even if the name is different.
+Most databases offer snapshot isolation (SI), often under another name, and rarely as the default. Postgres calls it Repeatable Read, and Oracle calls it Serializable. MySQL's Repeatable Read is close, but it still allows lost updates.
 
 SI gives you:
 - **Repeatable reads** (transactions see a frozen snapshot of the DB).

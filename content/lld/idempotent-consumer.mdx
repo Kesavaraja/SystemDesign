@@ -38,13 +38,14 @@ BEGIN;
   INSERT INTO processed_events (event_id, consumer, processed_at)
   VALUES ($1, 'orders_service', NOW())
   ON CONFLICT (event_id, consumer) DO NOTHING;
-  -- the ROW_COUNT tells us whether this is the first time
-  -- do the real work only if the insert actually happened
+  -- The application checks how many rows were inserted.
+  -- 0 rows: a replay, so ROLLBACK and acknowledge the message.
+  -- 1 row: the first delivery, so do the real work here:
   UPDATE orders SET status = 'paid' WHERE id = $order_id;
 COMMIT;
 ```
 
-The event is "processed" iff the transaction commits. Replays hit the unique constraint and short-circuit.
+The event is "processed" iff the transaction commits. Replays insert nothing, and the row count tells the consumer to stop. `ON CONFLICT DO NOTHING` raises no error, so you must check the count.
 
 ### 2. Compare-and-swap on a dedupe table
 

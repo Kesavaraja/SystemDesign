@@ -164,7 +164,7 @@ Fix: pool per criticality class (critical / normal / optional), not per dependen
 ## Modern alternatives
 
 - **Virtual threads** (Java 21+, Project Loom): millions of lightweight threads; eliminates most "thread pool" use cases. Your code looks blocking; runtime schedules.
-- **Async runtimes** (Tokio, asyncio, Node event loop): single-threaded event loop + task queue. Different model, same purpose.
+- **Async runtimes** (asyncio, Node event loop): single-threaded event loop + task queue. Different model, same purpose. Tokio is async too, but by default it spreads tasks over a work-stealing pool of threads.
 - **Actor systems** (Akka, Erlang): each actor has its own mailbox; messages distributed across worker threads.
 
 Thread pools are still the default for Java/C++/C# in 2026; async for Rust/Python/Node. Know both.
@@ -182,7 +182,7 @@ Thread pools are still the default for Java/C++/C# in 2026; async for Rust/Pytho
     "Self-submission deadlocks are easy to hit and hard to notice.",
     "Virtual threads / async obsolete much of the manual pool-sizing work; legacy code still uses pools.",
   ]}
-  realWorld="Java's `ThreadPoolExecutor` powers Tomcat, Netty, Kafka clients — essentially every JVM server. Nginx's worker pool + epoll is a thread-pool pattern applied to connection handling. Apache Spark's execution model is work-stealing thread pools per executor. Netflix moved many services to virtual threads in 2023-24 — the 10× reduction in pool complexity is driving broader adoption."
+  realWorld="Java's `ThreadPoolExecutor` powers Tomcat, Netty, Kafka clients — essentially every JVM server. Nginx's worker pool + epoll is a thread-pool pattern applied to connection handling. Each Apache Spark executor runs its tasks in a cached thread pool, and the scheduler limits how many run at once. Netflix moved many services to virtual threads in 2023-24 — the 10× reduction in pool complexity is driving broader adoption."
 />
 
 ## Interview pitfalls

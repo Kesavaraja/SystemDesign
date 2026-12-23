@@ -30,7 +30,7 @@ Most real systems stack 3 of these.
 
 A health check that only tests TCP connectivity misses half the problems. A good check:
 - Hits a real code path (not just `/health` returning `200`).
-- Checks downstream dependencies the service actually needs.
+- Checks what is specific to this server. Keep shared dependencies, such as the main database, out of the check that removes servers. If the database slows down, every server would fail at once.
 - Has a dead-man's switch for "process is up but stuck."
 - Separates **liveness** (should we kill it?) from **readiness** (should we route to it?).
 

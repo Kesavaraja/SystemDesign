@@ -41,7 +41,7 @@ A service mesh puts all of that in a **sidecar proxy** (Envoy) deployed alongsid
 - **mTLS between every pair of services** — zero-trust networking by default.
 - **Uniform retry/timeout/circuit-breaker** across all languages.
 - **L7 traffic management** — canary 5% of traffic to v2, mirror prod traffic to staging, route based on header.
-- **Rich telemetry** — every call gets trace spans, metrics, access logs without app code.
+- **Rich telemetry** — every call gets metrics, access logs and trace spans. To join spans into one trace, apps must still pass on the trace headers.
 - **Policy enforcement** — "service X cannot call service Y" as config, not code.
 - **Rate limiting + auth** — moved out of app code to the edge of each service.
 
@@ -82,7 +82,7 @@ A reasonable middle path: use the sidecar proxy *without* the full mesh — depl
 <ProsCons
   pros={[
     "mTLS, retries, timeouts, circuit breaking uniform across all services — regardless of language.",
-    "Observability (metrics + traces) for free; no code change in applications.",
+    "Metrics and access logs with no code change; traces need only header forwarding.",
     "Traffic management (canary, mirror, route-by-header) as declarative config.",
     "Decouples network concerns from business logic — ops can tune retries without a code deploy.",
   ]}
@@ -92,7 +92,7 @@ A reasonable middle path: use the sidecar proxy *without* the full mesh — depl
     "Adds 1–3 ms per hop — meaningful on tight latency budgets.",
     "The sidecar becomes a new failure mode: sidecar OOMs, sidecar can't reach control plane, iptables rules misbehave.",
   ]}
-  realWorld="Google runs essentially every internal service with mTLS via a mesh (not Istio — they use an internal system called gRPC + BoringSSL, but same shape). Lyft wrote Envoy in 2016 to handle their migration from monolith to microservices; it's now the default mesh proxy. The Monzo 2019 outage was traced to a Linkerd upgrade; the postmortem is the canonical cautionary tale on service mesh blast radius."
+  realWorld="Google authenticates and encrypts traffic between its internal services with its own protocol, ALTS, which does a similar job to mTLS in a mesh. Lyft wrote Envoy in 2016 to handle their migration from monolith to microservices; it's now the default mesh proxy. In Monzo's October 2017 outage, a bug in Kubernetes and its etcd client left Linkerd with stale service locations, and restarting Linkerd made things worse; the postmortem is a good cautionary tale on service mesh blast radius."
 />
 
 ## Interview pitfalls

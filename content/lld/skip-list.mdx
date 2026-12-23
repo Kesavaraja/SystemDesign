@@ -126,8 +126,8 @@ For a high-concurrency in-memory sorted structure, skip lists often win on throu
 
 ## Where skip lists ship in production
 
-- **Redis**: sorted sets (`ZADD`, `ZRANGE`) use a skip list for ordered access + a hash map for O(1) lookup by key. The combination is key to Redis's performance.
-- **LevelDB and RocksDB**: memtable is a skip list — lock-free concurrent inserts from many writer threads.
+- **Redis**: sorted sets (`ZADD`, `ZRANGE`) use a skip list for ordered access + a hash map for O(1) lookup by key. The combination is key to Redis's performance. Each link also stores how many items it skips, so finding rank 100 is O(log N).
+- **LevelDB and RocksDB**: memtable is a skip list. RocksDB allows concurrent inserts; LevelDB allows one writer at a time with lock-free readers.
 - **Apache Cassandra**: memtables use a `ConcurrentSkipListMap`.
 - **Java's `ConcurrentSkipListMap` / `ConcurrentSkipListSet`**: standard library.
 
@@ -159,7 +159,7 @@ Anywhere you see "in-memory sorted structure with high concurrent writes," skip 
     "Memory overhead ~2× element count for the multi-level pointers.",
     "Debugging is harder — nondeterministic behavior per run.",
   ]}
-  realWorld="Redis's sorted sets are the most-run skip list in production. LevelDB and RocksDB memtables use skip lists for concurrent insert throughput. Java's `ConcurrentSkipListMap` is the standard sorted map for concurrent access. The 1990 Pugh paper introducing skip lists remains one of the clearest data-structure papers ever written."
+  realWorld="Redis's sorted sets are the most-run skip list in production. LevelDB and RocksDB memtables use skip lists. Java's `ConcurrentSkipListMap` is the standard sorted map for concurrent access. The 1990 Pugh paper introducing skip lists remains one of the clearest data-structure papers ever written."
 />
 
 ## Interview pitfalls

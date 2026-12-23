@@ -34,6 +34,7 @@ const interviewFrontmatterSchema = z.object({
   prompt: z.string().min(1),
   references: z.array(z.string()).optional(),
   rubric: z.array(z.string()).optional(),
+  rubricSkills: z.array(z.string()).optional(),
   summary: z.string().optional(),
 })
 

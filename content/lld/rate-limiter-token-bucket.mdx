@@ -86,7 +86,7 @@ One round-trip. Atomic. Scales to millions of keys.
     "Rejecting under load is sometimes worse than queuing briefly — pick based on request shape.",
     "Clock skew between nodes can create brief inconsistencies.",
   ]}
-  realWorld="Stripe's API uses a per-API-key token bucket. Capacity is generous (burst to 100), rate is sustained (25/sec on standard keys). When you hit it, you get a 429 with a Retry-After header. The Redis-backed implementation serves ~1M checks per second globally."
+  realWorld="Stripe has described using token buckets to limit its API. By default an account gets 100 requests/sec in live mode and 25/sec in a sandbox, and single endpoints have lower limits. When you hit one, you get a 429 with a header that says which limit it was. The Redis-backed implementation serves ~1M checks per second globally."
 />
 
 ## Interview pitfalls

@@ -87,13 +87,13 @@ Reads now use the new column; writes still go to both (safe in case of rollback)
 
 ### Phase 4: contract
 
-Verify no code reads or writes `name`. Then:
+First deploy application code that only writes `full_name`. Once every old instance is gone, verify that nothing reads or writes `name`. Then:
 
 ```sql
 ALTER TABLE users DROP COLUMN name;
 ```
 
-Deploy application code that only writes `full_name`.
+The order matters. If you drop the column while the app still writes both, every write fails.
 
 Done. Four deploys, two weeks, zero downtime.
 

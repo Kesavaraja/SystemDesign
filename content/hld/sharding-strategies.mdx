@@ -71,7 +71,7 @@ Cross-shard transactions are a special horror. Spanner does them with 2PC + True
     "Rebalancing is multi-week work and every migration carries data-loss risk.",
     "You've just invented a distributed system with every CAP consequence attached.",
   ]}
-  realWorld="Instagram shards Postgres by user_id with ~4096 logical shards mapped onto ~32 physical servers. A new physical server picks up a block of logical shards without data moving (consistent-hash-style). Figma famously stayed on one Postgres for years, then horizontally sharded in 2023 using Vitess — their blog is the canonical case study of 'shard later than you think'."
+  realWorld="Instagram shards Postgres by user_id with ~4096 logical shards mapped onto ~32 physical servers. A new physical server picks up a block of logical shards without data moving (consistent-hash-style). Figma famously stayed on one Postgres for years, then horizontally sharded in 2023 with its own Postgres proxy, DBProxy — their blog is the canonical case study of 'shard later than you think'."
 />
 
 ## Interview pitfalls

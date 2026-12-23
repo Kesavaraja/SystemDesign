@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRight, ArrowUpRight } from 'lucide-react'
-import { useEffect, useMemo } from 'react'
+import { lazy, Suspense, useEffect, useMemo } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   getJourney,
@@ -15,6 +15,11 @@ import { TopicToc, extractToc } from '../components/TopicToc'
 import { useRouteMeta } from '../lib/meta'
 import { markVisited } from '../progress/visited'
 import type { Topic } from '../types'
+
+// Loaded separately, because it brings the whole question bank with it.
+const LessonCheck = lazy(() =>
+  import('../components/evaluate/LessonCheck').then((m) => ({ default: m.LessonCheck })),
+)
 
 function scoreRelated(current: Topic, other: Topic): number {
   if (other.slug === current.slug) return -1
@@ -193,6 +198,10 @@ export function TopicPage() {
       <div className="prose-topic">
         <Body />
       </div>
+
+      <Suspense fallback={null}>
+        <LessonCheck key={topic.slug} topic={topic.slug} />
+      </Suspense>
 
       {topic.nextLevel && topic.nextLevel.length > 0 && (
         <section className="mt-10 border-t border-border pt-6">

@@ -45,7 +45,7 @@ User-visible metrics only. Internal correctness bugs that users don't notice sho
 
 | SLO | Downtime / month | Downtime / year | Realistic for |
 |---|---|---|---|
-| 99% | 7 h | 3.5 days | Low-stakes internal |
+| 99% | 7 h | 3.65 days | Low-stakes internal |
 | 99.9% | 43 min | 8.8 hours | Most SaaS |
 | 99.95% | 22 min | 4.4 hours | Payments, ride-hail |
 | 99.99% | 4 min | 52 min | Trading, telecom |
@@ -70,7 +70,7 @@ Static thresholds are noisy. Burn rate alerts are the modern alternative:
 That's a page-worthy alert, even if the current error rate "looks normal" in absolute terms. It accounts for both the rate *and* the window.
 
 Multi-window alerts (Google SRE Workbook):
-- **Fast burn**: 1-hour window + 5-minute window, both burning > 14.4× SLO → page immediately.
+- **Fast burn**: 1-hour window + 5-minute window, both burning the budget at > 14.4× the sustainable rate → page immediately.
 - **Slow burn**: 6-hour + 30-minute windows, both burning > 6× → page within the hour.
 - **Very slow**: 3-day + 6-hour windows → ticket.
 

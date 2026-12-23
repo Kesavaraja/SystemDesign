@@ -19,7 +19,7 @@ hints:
 
 ## What strong answers add
 
-- Query fan-out: one user query fans out to ~1000 index shards in parallel. Each shard takes ~10ms. The 100ms budget is end-to-end, not per-shard. Actual aggregate index work is more like **28k × 1000 = 28M index operations/sec**.
+- Query fan-out: one user query fans out to ~1000 index shards in parallel. Each shard takes ~10ms. The 100ms budget is end-to-end, not per-shard. Actual aggregate index work is more like **280k × 1000 = 280M index operations/sec**.
 - Caching does most of the work: repeat queries ("weather"), auto-complete prefix matches, and news/entity boxes hit caches at the edge long before the index.
 - Search traffic has strong daily/weekly patterns. Peak is during work hours in whichever timezone is awake; near-continuous somewhere.
-- Compare: Twitter/X does ~5-10k tweets/sec; Google does **30× that many searches per second**. Search is massive by comparison.
+- Compare: Twitter/X does ~5-10k tweets/sec; Google does **10-20× that many searches per second** on average. Search is massive by comparison.

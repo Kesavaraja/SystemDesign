@@ -15,6 +15,7 @@ rubric:
   - Handled presence and cursor sync as separate ephemeral state.
   - Discussed offline edit sync and conflict resolution.
   - Addressed snapshotting so new joiners don't replay the full history.
+rubricSkills: [crdts, event-sourcing, sharding-strategies, real-time-delivery-patterns, consistency, event-sourcing]
 ---
 
 ## Numbers first
@@ -40,7 +41,7 @@ Two approaches to concurrent editing. Both guarantee **eventual convergence** â€
 
 - Ops carry enough metadata (unique id + causal history) that concurrent ops commute mathematically.
 - Server just appends to a log. Clients merge locally. No transformation function.
-- Figma, Notion, Linear use CRDTs. Simpler protocol, heavier per-op payload.
+- Yjs and Automerge are the common libraries. Simpler protocol, heavier per-op payload. Figma takes ideas from CRDTs but relies on a central server.
 
 **For the interview**: Either is defensible. CRDT is the "modern" choice; OT is the "Google Docs did it this way" choice.
 

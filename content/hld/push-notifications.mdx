@@ -90,7 +90,7 @@ Build dashboards at each level. The gap between "sent" and "delivered" and "open
 
 Every provider has limits:
 - **APNs**: ~1000 notifications/sec per topic per client, HTTP/2 multiplexed.
-- **FCM**: ~1000 messages/sec per project by default, higher on quota increase.
+- **FCM**: 600,000 messages per minute per project by default (~10,000/sec), higher on quota increase. One Android device can receive at most 240 per minute.
 - **Hard caps**: exceed them and the provider returns 429 or throttles — delivery degrades silently.
 
 Apply [token bucket](/topic/rate-limiter-token-bucket) per provider per worker. Pipeline to the provider using HTTP/2 multiplexing for throughput.
@@ -119,6 +119,8 @@ Not every notification is urgent. Categories:
 - **Time-sensitive** (ride arriving, meeting starting) — within seconds.
 - **Marketing / engagement** — can wait; batch; send in the user's local morning.
 - **Digest** — collect multiple events, send one summary.
+
+Give urgent messages their own queue and workers. In a shared queue, a login code waits behind millions of marketing messages.
 
 Routing decisions depend on category, user preferences, and historical engagement. ML-driven "best time to send" is standard in large consumer apps.
 

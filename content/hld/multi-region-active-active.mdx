@@ -50,9 +50,9 @@ Every region has every key. Conflicts resolved by last-write-wins with vector cl
 - Simple to operate; DynamoDB does it managed.
 - Loses writes on conflict. Usually fine for user profiles, not for financial records.
 
-### Replicate everything, application resolution (Cassandra)
+### Replicate everything, application resolution (Riak, the original Dynamo)
 
-Same as above but the application reads both versions and decides.
+Same as above but the store keeps both versions, and the application reads them and decides. Cassandra does not do this: it keeps only the latest timestamp.
 
 - Handles complex conflicts. Shopping cart union, counter sum, "latest comment wins."
 - Requires every service to understand conflict semantics.
@@ -72,6 +72,10 @@ Data structures designed to merge commutatively.
 - Elegant for compatible types.
 - Doesn't cover everything — try to CRDT a relational schema and you'll struggle.
 
+## Rules that need one answer everywhere
+
+Some checks cannot be local. Two people can claim the same username in different regions within the replication delay, and both checks pass. Give each name one owning region, or use consensus for that one operation.
+
 ## Latency math
 
 Region | Pacific coast (US-West) | Virginia (US-East) | Frankfurt (EU) | Tokyo (JP)
@@ -83,7 +87,7 @@ Tokyo | 110ms | 170ms | 230ms | 0
 
 - Same-region writes: < 10ms.
 - Cross-region sync writes: 70-230ms per hop.
-- Three-region consensus: ≥ 150ms per write (two slowest regions must agree).
+- Three-region consensus: one round trip to the *nearest* other region, because the leader plus one is a majority. From US-East that is about 70ms, and more if clients are far from the leader.
 
 If your p99 write budget is 50ms, cross-region consensus is dead on arrival.
 

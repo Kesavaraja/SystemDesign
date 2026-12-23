@@ -8,6 +8,7 @@ import {
   Layers,
   MessageCircle,
   Repeat,
+  Target,
   Timer,
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
@@ -89,6 +90,19 @@ export function Home() {
             )
           })}
         </div>
+      </section>
+
+      <section className="card flex flex-wrap items-center justify-between gap-6">
+        <div className="max-w-prose">
+          <h2 className="text-lg font-semibold">Not sure where to start?</h2>
+          <p className="mt-2 text-sm text-muted">
+            Take a 20-question diagnostic. It shows your strengths and weak spots across ten skill
+            areas, and which lessons to read first. No API key needed.
+          </p>
+        </div>
+        <Link to="/evaluate" className="btn-primary">
+          <Target size={16} /> Evaluate yourself
+        </Link>
       </section>
 
       <section>

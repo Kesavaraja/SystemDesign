@@ -45,7 +45,7 @@ Total: 4M × 1024 = ~4B IDs/sec fleet-wide. Enough for essentially anyone.
 class SnowflakeGenerator {
   private lastMs = -1
   private seq = 0
-  private readonly epochMs = 1577836800000  // 2026-01-01 as example
+  private readonly epochMs = 1577836800000  // 2020-01-01 as example
   constructor(private machineId: number) {
     if (machineId < 0 || machineId > 1023) throw new Error('bad machine id')
   }
@@ -103,10 +103,10 @@ Three strategies, ordered by robustness:
 | | Size | Sortable | Needs coordination | External-safe? |
 |---|---|---|---|---|
 | UUIDv4 | 128 | ❌ | ❌ | ✅ |
-| UUIDv7 | 128 | ✅ | ❌ | ✅ |
+| UUIDv7 | 128 | ✅ | ❌ | ⚠️ (leaks timestamp) |
 | ULID | 128 | ✅ | ❌ | ✅ |
 | Snowflake | 64 | ✅ | Machine ID | ⚠️ (leaks timestamp) |
-| KSUID | 160 | ✅ | ❌ | ✅ |
+| KSUID | 160 | ✅ | ❌ | ⚠️ (leaks timestamp) |
 
 ## Watch out
 
@@ -135,4 +135,4 @@ Three strategies, ordered by robustness:
 - Reaching for UUIDv4 'because it's a standard.' Unsorted inserts into a B-tree are 5–10× slower than sorted ones at scale; UUIDv7 or snowflake wins.
 - Not naming the clock-skew failure mode. Every real snowflake implementation handles it; dismissing it is a flag.
 - Centralized ID service with every INSERT doing a network call. Latency floor = network RTT. Not an ID service — it's the main bottleneck.
-- Forgetting external exposure. Exposing a snowflake ID in a URL leaks the creation time; for user-facing identifiers, consider KSUID or a separate opaque alias.
+- Forgetting external exposure. Exposing a snowflake ID in a URL leaks the creation time, and IDs that follow a pattern can be guessed. For user-facing identifiers, use a random alias such as UUIDv4, and always check permissions.

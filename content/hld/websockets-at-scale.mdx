@@ -22,7 +22,7 @@ For real-time chat, live sports scores, collaborative docs, trading — WebSocke
 ## What changes when you choose persistent connections
 
 - **The unit of load is a *connection*, not a request.** 1M users = 1M open sockets, each holding file descriptors, memory, and TCP state.
-- **Load balancers need L7 awareness.** L4 round-robin doesn't understand "connection #3 is for user A, don't kill it." Use HAProxy, NGINX, Envoy with sticky routing.
+- **Load balancers must handle long-lived connections.** Both L4 and L7 work: a TCP connection stays on one server either way. Raise idle timeouts, and drain slowly on deploys. Use L7 if you need to route by path, header or user.
 - **Scaling means adding servers that hold connections, not that serve requests.** A gateway tier dedicated to connection handling.
 - **Restarts are user-visible.** Every deploy rotates connections. Clients must reconnect gracefully.
 
@@ -90,7 +90,7 @@ Good fit: dashboards, notifications, status feeds. Not a fit: chat, collaborativ
   ]}
   cons={[
     "Connections are expensive at scale — file descriptors, memory, tuning per node.",
-    "Load balancer must be L7-aware; L4 round-robin doesn't work.",
+    "Load balancers need long idle timeouts and slow draining; round-robin spreads new connections, not existing ones.",
     "Reconnect storms after any gateway failure — must be designed for.",
     "No delivery guarantees without app-level acks; TCP alone doesn't cut it.",
   ]}
@@ -100,6 +100,6 @@ Good fit: dashboards, notifications, status feeds. Not a fit: chat, collaborativ
 ## Interview pitfalls
 
 - Treating a WebSocket connection as 'just like a request.' It's a long-held resource.
-- L4 load balancing in the design. WebSocket needs L7 or at least connection affinity.
+- Forgetting that existing connections do not move. A new server stays empty until clients reconnect.
 - No reconnect story. Reconnect storms are the typical failure mode.
 - Assuming TCP guarantees delivery. The client disconnecting mid-message is common; app-level acks are the fix.

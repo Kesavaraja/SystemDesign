@@ -78,7 +78,7 @@ Event sourcing is the deepest of the three, and the one you should almost never 
     "GDPR deletion requires crypto-shredding or explicit anonymization events.",
     "The learning curve is steep — new engineers routinely build broken read models for months.",
   ]}
-  realWorld="LMAX built the entire London stock exchange matching engine on event sourcing in 2011 — 6M orders/sec on one thread, because the log is append-only and deterministic replay reconstructs any state. Nubank, Latin America's largest neobank, uses Datomic (event-sourced DB) as the system of record for every customer transaction. The usual cautionary tale: a team adopts ES for a simple CRUD app and spends six months reinventing joins."
+  realWorld="LMAX, a London trading platform that started inside Betfair, built its core on event sourcing — 6M orders/sec on one thread, as Martin Fowler described in 2011, because the log is append-only and deterministic replay reconstructs any state. Nubank, Latin America's largest neobank, uses Datomic (event-sourced DB) as the system of record for every customer transaction. The usual cautionary tale: a team adopts ES for a simple CRUD app and spends six months reinventing joins."
 />
 
 ## Interview pitfalls

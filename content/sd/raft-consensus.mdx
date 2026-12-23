@@ -23,11 +23,11 @@ Raft splits consensus into three named parts. If you can describe each in a sent
 
 ```
 Leader:    [ t1:x=1 ] [ t1:y=2 ] [ t2:x=3 ] [ t2:y=4* ]
-Follower1: [ t1:x=1 ] [ t1:y=2 ] [ t2:x=3 ] [ t2:y=4* ]
+Follower1: [ t1:x=1 ] [ t1:y=2 ] [ t2:x=3 ]
 Follower2: [ t1:x=1 ] [ t1:y=2 ] [ t2:x=3 ]
                                              ↑
                                        committed up to here
-                                       (majority = leader + F1)
+                                       (y=4 is only on the leader)
 ```
 
 `t` is the term. `*` means pending (not yet majority). The state machine (the thing you actually want — a KV store, a config) only applies committed entries, in order.

@@ -2,7 +2,7 @@
 slug: dau-to-cores
 title: DAU to CPU cores — translating scale to hardware
 prompt: Your service has 50M DAU. Each user hits your API ~30 times per day. Average request takes 20ms of CPU time at the service layer. Estimate (a) average QPS, (b) peak QPS at 4× average, (c) number of CPU cores required at peak assuming 70% target utilization.
-expectedRange: 500-700 cores
+expectedRange: Average ~17k QPS, peak ~70k QPS, 1,600-2,500 cores
 category: capacity
 hints:
   - QPS = DAU × requests/day / 86400.
@@ -17,7 +17,7 @@ hints:
 - CPU-seconds per second at peak: 70k × 0.020s = **1,400 CPU-seconds/sec = 1,400 cores busy**
 - At 70% target utilization: 1,400 / 0.7 ≈ **~2,000 cores needed**
 
-Scaled to typical cloud instances (e.g., c6i.4xlarge with 16 cores), that's **~125 instances**.
+Scaled to typical cloud instances (e.g., c6i.4xlarge with 16 vCPUs), that's **~125 instances**.
 
 ## What strong answers add
 

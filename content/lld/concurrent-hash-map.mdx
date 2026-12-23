@@ -30,6 +30,10 @@ Works. Serializes all operations through one mutex. 16 threads doing lookups = 1
 
 Concurrent hash maps allow many operations in parallel — the whole point of using threads.
 
+## A safe map does not make your code safe
+
+`if (!map.containsKey(k)) map.put(k, v)` is still a race. Each call is safe, but another thread can run between them. Use one atomic operation instead: `putIfAbsent` or `computeIfAbsent` in Java.
+
 ## Strategy 1: Lock striping
 
 Divide buckets into N stripes, one lock per stripe. A thread touching stripe `hash(k) % N` only contends with others on the same stripe.
@@ -92,7 +96,7 @@ insert(k, v):
 - **Pros**: no thread ever blocks. No priority inversion. No deadlock.
 - **Cons**: higher memory overhead (atomic wrappers). ABA problem. Complex to reason about.
 
-Used in Java's `ConcurrentHashMap` 1.8+ for simple bucket inserts, Rust's `DashMap`, Go's `sync.Map`.
+Used in Java's `ConcurrentHashMap` 1.8+ for simple bucket inserts. Rust's `DashMap` uses sharded locks instead.
 
 ## The read path
 
@@ -136,7 +140,7 @@ Weakly consistent is the usual choice.
 
 ## Memory model concerns
 
-In Java / JVM, reads of object fields are not atomic by default. A thread might see a partially-constructed Node. The fix:
+In Java / JVM, reading a reference is atomic, but without `volatile` nothing orders it after the writes that filled the object. A thread might see a partially-constructed Node. The fix:
 
 - `volatile` fields for next pointers and value.
 - `final` for key — guaranteed visible after safe publication.

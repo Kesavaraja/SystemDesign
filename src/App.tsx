@@ -51,6 +51,27 @@ const GlossaryPage = lazy(() =>
 const TopicsIndexPage = lazy(() =>
   import('./routes/TopicsIndexPage').then((m) => ({ default: m.TopicsIndexPage })),
 )
+const EvaluatePage = lazy(() =>
+  import('./routes/EvaluatePage').then((m) => ({ default: m.EvaluatePage })),
+)
+const EvaluateSessionPage = lazy(() =>
+  import('./routes/EvaluateSessionPage').then((m) => ({ default: m.EvaluateSessionPage })),
+)
+const EvaluateAreaPage = lazy(() =>
+  import('./routes/EvaluateAreaPage').then((m) => ({ default: m.EvaluateAreaPage })),
+)
+const EvaluateDesignIndex = lazy(() =>
+  import('./routes/EvaluateDesignIndex').then((m) => ({ default: m.EvaluateDesignIndex })),
+)
+const EvaluateDesignPage = lazy(() =>
+  import('./routes/EvaluateDesignPage').then((m) => ({ default: m.EvaluateDesignPage })),
+)
+const EvaluatePlanPage = lazy(() =>
+  import('./routes/EvaluatePlanPage').then((m) => ({ default: m.EvaluatePlanPage })),
+)
+const EvaluateHistoryPage = lazy(() =>
+  import('./routes/EvaluateHistoryPage').then((m) => ({ default: m.EvaluateHistoryPage })),
+)
 const NotFoundPage = lazy(() =>
   import('./routes/NotFoundPage').then((m) => ({ default: m.NotFoundPage })),
 )
@@ -76,6 +97,13 @@ export default function App() {
             <Route path="/interview/journeys" element={<InterviewJourneysIndex />} />
             <Route path="/interview/journeys/:slug" element={<InterviewJourneyExercisePage />} />
             <Route path="/interview/:slug" element={<InterviewPage />} />
+            <Route path="/evaluate" element={<EvaluatePage />} />
+            <Route path="/evaluate/session/:id" element={<EvaluateSessionPage />} />
+            <Route path="/evaluate/area/:area" element={<EvaluateAreaPage />} />
+            <Route path="/evaluate/design" element={<EvaluateDesignIndex />} />
+            <Route path="/evaluate/design/:slug" element={<EvaluateDesignPage />} />
+            <Route path="/evaluate/plan" element={<EvaluatePlanPage />} />
+            <Route path="/evaluate/history" element={<EvaluateHistoryPage />} />
             <Route path="/flash" element={<FlashPage />} />
             <Route path="/estimate" element={<EstimateIndex />} />
             <Route path="/estimate/:slug" element={<EstimatePage />} />

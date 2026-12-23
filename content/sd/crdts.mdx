@@ -115,14 +115,14 @@ Powers CRDT-based collaborative editors.
 ### Collaborative editing
 
 - **Automerge**: JSON CRDT library. Peer-to-peer document sync.
-- **Yjs**: popular CRDT for text and rich data. Used in Figma, Linear, Zed editor.
+- **Yjs**: popular CRDT library for text and rich data.
 - **Google Docs**: historically OT, but modern approaches lean CRDT.
 
 Real-time collaboration without a central server was the CRDT revolution.
 
 ### Offline-first apps
 
-Apps that work offline and sync on reconnect. Notion, Linear, Figma, Apple Notes — all rely on CRDT-like merge semantics.
+Apps that work offline and sync on reconnect. They need a rule for merging edits made apart, and CRDTs are one. Figma takes ideas from CRDTs but keeps a central server, which stores the latest value of each property.
 
 ### Distributed databases
 
@@ -179,7 +179,7 @@ CRDTs give per-object convergence. Multi-object invariants (balance ≥ 0) are N
     "Semantic choices (LWW vs add-wins vs remove-wins) are app-specific; picking is non-trivial.",
     "Doesn't preserve multi-object invariants — if your app needs them, you still need coordination.",
   ]}
-  realWorld="Figma's multi-user editing is built on CRDTs (their 2019 blog post walks through the choices). Linear's local-first sync uses Yjs. Automerge powers the local-first movement (local-first.dev). Riak offered CRDT data types as first-class primitives starting in 2013 — Basho's engineering was the canonical early production CRDT work. Microsoft's Fluid Framework powers collaborative editing in Office with CRDT-flavored semantics."
+  realWorld="Figma's multi-user editing is inspired by CRDTs, but its 2019 blog post says it does not use true ones: a central server decides the order, so it can drop much of the overhead. Automerge powers the local-first movement (local-first.dev). Riak offered CRDT data types as first-class primitives starting in 2013 — Basho's engineering was the canonical early production CRDT work. Microsoft's Fluid Framework powers collaborative editing in Office with CRDT-flavored semantics."
 />
 
 ## Interview pitfalls

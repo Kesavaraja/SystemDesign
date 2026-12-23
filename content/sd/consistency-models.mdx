@@ -12,7 +12,7 @@ nextLevel:
 
 ## The hierarchy, strictest first
 
-1. **Linearizable (strong):** Every operation looks instantaneous between its start and end. Reads always see the latest committed write. Needs consensus — slow, but intuitive.
+1. **Linearizable (strong):** Every operation looks instantaneous between its start and end. Reads always see the latest committed write. Needs a majority of replicas to agree, and full consensus for operations such as compare-and-set. Slow, but intuitive.
 2. **Sequential:** All nodes agree on an order of operations, but it may not be real-time. Rare in the wild; often conflated with linearizable in interviews.
 3. **Causal:** If write A happened-before write B, every replica sees A before B. Concurrent writes may be seen in different orders. Good fit for collaborative apps.
 4. **Read-your-writes:** After you write, you see your own write. Nothing is guaranteed about other users' writes. Common with "sticky session" caching.

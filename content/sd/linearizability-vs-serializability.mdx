@@ -27,7 +27,7 @@ They are orthogonal. You can have linearizability without serializability, seria
 
 **Example**: a distributed counter. If client A does `counter += 1` and ack'd, client B's subsequent `GET counter` must see the increment.
 
-**Who gives it**: Spanner, etcd, ZooKeeper. Quorum reads + writes (`R + W > N`) help but don't alone guarantee it — you need read repair, fencing, or [consensus](/topic/raft-consensus).
+**Who gives it**: Spanner and etcd. ZooKeeper does for writes, but its ordinary reads can be stale. Quorum reads + writes (`R + W > N`) help but don't alone guarantee it — you need read repair, fencing, or [consensus](/topic/raft-consensus).
 
 **Who doesn't**: DynamoDB (default), Cassandra, Riak. They offer "last write wins" or eventual consistency. Reads can see stale data even after a write ack.
 
@@ -47,7 +47,7 @@ They are orthogonal. You can have linearizability without serializability, seria
 
 | | Serializable | Not serializable |
 |---|---|---|
-| **Linearizable** | Strict serializability (Spanner, VoltDB) | Linearizable KV store (etcd, ZooKeeper) |
+| **Linearizable** | Strict serializability (Spanner, etcd, VoltDB) | A single-key register or compare-and-set store |
 | **Not linearizable** | Serializable snapshot isolation (Postgres single-node) | Most defaults (Read Committed, eventual) |
 
 ### Both — "strict serializability"
@@ -56,7 +56,7 @@ Spanner, VoltDB, FoundationDB. Strongest possible guarantee — serializable tra
 
 ### Linearizable only
 
-A distributed key-value store where every operation is single-key. etcd, ZooKeeper. You can do `cas(key, old, new)` safely across clients, but you don't have multi-key transactions.
+A distributed key-value store where every operation is single-key. You can do `cas(key, old, new)` safely across clients, but you don't have multi-key transactions. etcd goes further: its transactions can cover several keys, so it is strictly serializable.
 
 ### Serializable only
 
@@ -92,7 +92,7 @@ Reading Jepsen reports is the most efficient way to learn what these words actua
   pros={[
     "Precise vocabulary for strong-consistency claims; cuts through marketing.",
     "Enables layering: a system with linearizable single-ops + application-side serialization can give per-object strong guarantees.",
-    "The distinction clarifies why Spanner is 'stricter' than etcd — same distributed strength, more operations.",
+    "The distinction clarifies what a single-key store lacks: the same distributed strength, but no transactions.",
     "Guides the right tradeoff: weaker consistency models are cheaper and faster; strict serializability is expensive for good reasons.",
   ]}
   cons={[

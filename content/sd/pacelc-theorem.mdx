@@ -26,8 +26,8 @@ Two choices, not one. The second choice is the one you actually live with.
 | | On Partition (P) | Else (E) | Example |
 |---|---|---|---|
 | **PA/EL** | A | L | DynamoDB default, Cassandra, Riak |
-| **PA/EC** | A | C | — rare; most AP systems also pick L |
-| **PC/EL** | C | L | MongoDB, Google Spanner with bounded staleness |
+| **PA/EC** | A | C | MongoDB in Abadi's original paper; rare |
+| **PC/EL** | C | L | Yahoo's PNUTS, Google Spanner with bounded staleness |
 | **PC/EC** | C | C | Spanner with strong read, VoltDB, traditional RDBMS with sync replica |
 
 - **PA/EL** systems prioritize fast, always-on reads. Staleness is possible even without a partition.

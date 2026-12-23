@@ -2,7 +2,7 @@
 slug: chat-message-storage
 title: Chat app — message storage for one year
 prompt: A chat app has 50M MAU. Average user sends 20 messages per day. Average message is 100 bytes (metadata) + 50 bytes (text content). Estimate one year of message storage with 3× replication. Then estimate the write QPS at peak.
-expectedRange: Storage 150-500 TB, peak write 50k-200k QPS
+expectedRange: Storage 80-160 TB, peak write 20k-35k QPS
 category: storage+throughput
 hints:
   - MAU, not DAU. Not every MAU is active daily.

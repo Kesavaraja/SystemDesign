@@ -40,7 +40,7 @@ Consequence: timeouts are not an implementation detail, they're how consensus ge
 
 Randomized algorithms achieve consensus in asynchronous networks with high probability (not deterministic certainty). Ben-Or's algorithm (1983) does it with coin flips.
 
-Consequence: Byzantine fault-tolerant protocols (Honeybadger, BFT-SMaRt) use randomization.
+Consequence: some Byzantine fault-tolerant protocols, such as HoneyBadgerBFT, use randomization and need no timeouts to make progress.
 
 ### Trust the clock
 
@@ -54,7 +54,7 @@ Google's Spanner uses TrueTime: bounded uncertainty in physical time. Nodes know
 
 ## In an interview
 
-The interviewer asks: "Why does Raft have election timeouts?" The answer isn't "because elections take time." It's: **because FLP says you can't do consensus without timeouts**. Timeouts are how we evade the impossibility.
+The interviewer asks: "Why does Raft have election timeouts?" The answer isn't "because elections take time." It's: **because FLP says a deterministic protocol can't guarantee consensus without some timing assumption**. Timeouts are how Raft adds one. Randomization is the other way out.
 
 A related question: "What if a node is slow but not dead?" Answer: You cannot distinguish them in an asynchronous network. Your timeout says "if you don't respond by T, I assume you're dead." That's FLP in operation.
 
@@ -62,7 +62,7 @@ A related question: "What if a node is slow but not dead?" Answer: You cannot di
 
 - No consensus protocol will terminate in bounded time under adversarial scheduling.
 - With N nodes and up to F faulty, crash-tolerant consensus needs N ≥ 2F + 1 (quorum math). Byzantine needs N ≥ 3F + 1.
-- Consensus requires at least 2 round-trips in the common case (Paxos, Raft). The RTT is the theoretical floor.
+- With a stable leader, a commit takes 1 round trip to a majority (Multi-Paxos, Raft). Electing a leader costs an extra one.
 
 <ProsCons
   pros={[
@@ -77,7 +77,7 @@ A related question: "What if a node is slow but not dead?" Answer: You cannot di
     "Doesn't tell you *how* to pick timeouts, just that you must.",
     "Often invoked to wave hands at complex design problems rather than engage with them.",
   ]}
-  realWorld="Every modern consensus protocol — Raft, Paxos, Zab, EPaxos, Byzantine PBFT — explicitly deals with the FLP compromise through timeouts, leader leases, or randomization. Google Spanner's TrueTime work is explicitly motivated by sidestepping FLP by adding a (bounded) synchrony assumption. The 2013 paper 'In Search of an Understandable Consensus Algorithm' (Raft) frames its design decisions around FLP's implications."
+  realWorld="Every modern consensus protocol — Raft, Paxos, Zab, EPaxos, Byzantine PBFT — explicitly deals with the FLP compromise through timeouts, leader leases, or randomization. Google Spanner's TrueTime work is explicitly motivated by sidestepping FLP by adding a (bounded) synchrony assumption."
 />
 
 ## Interview pitfalls

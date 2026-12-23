@@ -29,7 +29,7 @@ That's the whole theorem. Everything else is picking the numbers.
 | 5 | 3 | 3 | Tolerates 2 failures, higher write latency |
 | 3 | 1 | 1 | Eventually consistent — fast, but you might read stale |
 
-The symmetric `W = R = ⌈(N+1)/2⌉` is what Cassandra calls `QUORUM` and Dynamo calls majority. It's the default for a reason: tolerates one node loss, keeps linearizability.
+The symmetric `W = R = ⌈(N+1)/2⌉` is what Cassandra calls `QUORUM` and Dynamo calls majority. It's the default for a reason: with N=3 it tolerates one node loss, and every read overlaps the latest write.
 
 ## What the inequality does not give you
 
@@ -54,7 +54,7 @@ Dynamo-style systems bend the rule: when a replica is unreachable, write to a *s
     "Latency = latency of the slowest replica in the quorum (tail-at-scale).",
     "Sloppy quorum trades consistency for availability in a way that's easy to miss.",
   ]}
-  realWorld="Cassandra ships with LOCAL_QUORUM as the production default for multi-region deployments: W=R=⌈RF/2⌉+1 inside one region, EACH_QUORUM across regions for the paranoid. Discord reads chat messages at QUORUM, writes at QUORUM — about 1.5ms p99 on a 3-replica cluster."
+  realWorld="LOCAL_QUORUM is the common recommendation for multi-region Cassandra: W=R=⌊RF/2⌋+1 inside one region, EACH_QUORUM across regions for the paranoid."
 />
 
 ## In an interview

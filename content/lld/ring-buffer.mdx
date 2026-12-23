@@ -143,11 +143,11 @@ Linux's perf and tracing subsystems use ring buffers for lock-free event submiss
 
 ### Message brokers
 
-Kafka's producer and consumer clients use ring buffers internally for batching. Aeron (high-perf messaging, LMAX again) uses ring buffers end-to-end.
+Aeron (high-performance messaging) is built around ring buffers. Kafka's producer is not: it keeps a queue of batches for each partition.
 
 ### Logging
 
-High-performance logging libraries (Log4j2 Async, Zap in Go) use ring buffers to decouple the hot-path log call from the slow disk write.
+High-performance logging libraries (such as Log4j2's async loggers, which use the Disruptor) use ring buffers to decouple the hot-path log call from the slow disk write.
 
 ### WebAssembly / JS AudioWorklets
 
@@ -202,7 +202,7 @@ Resizes if full. Loses the "constant memory" guarantee but adds flexibility. Rar
     "False sharing between head/tail requires explicit padding on multi-core.",
     "FIFO-only; no priority or random access.",
   ]}
-  realWorld="LMAX's Disruptor (2011) powered a trading exchange at 6M orders/sec on one thread. Linux's io_uring, XDP, and perf subsystems use ring buffers for kernel↔userspace communication without copies. Chromium's audio pipeline uses ring buffers to connect threads with strict real-time constraints. Aeron (Real Logic / LMAX) is the modern high-performance messaging framework built entirely around ring buffers. Kafka's client libraries use ring buffer batching to achieve millions of messages/sec."
+  realWorld="LMAX's Disruptor (2011) powered a trading exchange at 6M orders/sec on one thread. Linux's io_uring, XDP, and perf subsystems use ring buffers for kernel↔userspace communication without copies. Chromium's audio pipeline uses ring buffers to connect threads with strict real-time constraints. Aeron (Real Logic / LMAX) is the modern high-performance messaging framework built entirely around ring buffers."
 />
 
 ## Interview pitfalls

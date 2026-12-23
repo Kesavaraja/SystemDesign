@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a0a0e"/>
+      <stop offset="100%" stop-color="#14161e"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#g)"/>
+  <rect x="80" y="130" width="60" height="4" fill="#78a0ff"/>
+  <text x="80" y="110" font-family="Inter, system-ui, sans-serif" font-size="22" font-weight="500" letter-spacing="4" fill="#969cac">LEDGER · PART 5</text>
+  <text x="80" y="230" font-family="Georgia, 'Times New Roman', serif" font-size="68" font-weight="600" fill="#e8eaf0">Mrs. Banerjee's three-way payout</text>
+  <text x="80" y="308" font-family="Georgia, 'Times New Roman', serif" font-size="68" font-weight="600" fill="#e8eaf0">— and the compensations that put</text>
+  <text x="80" y="386" font-family="Georgia, 'Times New Roman', serif" font-size="68" font-weight="600" fill="#e8eaf0">the money back</text>
+  <text x="80" y="504" font-family="Inter, system-ui, sans-serif" font-size="26" fill="#969cac">Monday, 10:47 AM. A split payout — ₹240,000 across three</text>
+  <text x="80" y="540" font-family="Inter, system-ui, sans-serif" font-size="26" fill="#969cac">banks — succeeds on two and fails on the third. Aditi</text>
+  <text x="80" y="570" font-family="Inter, system-ui, sans-serif" font-size="20" font-weight="600" fill="#78a0ff">Design Ladder</text>
+  <text x="80" y="596" font-family="Inter, system-ui, sans-serif" font-size="16" fill="#969cac">System design for L5 / L6 interviews</text>
+</svg>

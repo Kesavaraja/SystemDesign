@@ -36,7 +36,9 @@ Compare to Raft: 10 crash faults → 21 nodes. BFT is 50% more infrastructure *a
 
 Lamport's 1982 paper: N generals coordinate an attack on a city. Some generals are traitors who send inconsistent messages ("attack!" to one, "retreat!" to another). All loyal generals must reach the same decision despite the traitors.
 
-The result: no deterministic protocol works for N ≤ 3f. You need `N ≥ 3f + 1`.
+The result: with ordinary, unsigned messages, no protocol works for N ≤ 3f. You need `N ≥ 3f + 1`.
+
+The same paper shows that signed messages remove this limit, because a traitor can no longer lie about what others said. That only works if message delays have a known limit. On a real network they do not, so practical protocols such as PBFT need `3f + 1` even with signatures.
 
 This is mathematics, not engineering. You cannot code around the bound.
 
@@ -62,9 +64,9 @@ Client ──request──► Primary
             └────►Client collects f+1 matching replies
 ```
 
-Three rounds of all-to-all messaging per operation. Message complexity: O(N²).
+One broadcast from the primary, then two rounds of all-to-all messaging per operation. Message complexity: O(N²).
 
-For 100 nodes, each op = 30,000+ messages. Doesn't scale beyond ~50 nodes practically.
+For 100 nodes, each op = about 20,000 messages. Doesn't scale beyond ~50 nodes practically.
 
 PBFT works. It just doesn't scale.
 

@@ -49,7 +49,7 @@ Three flavors, in order of operational complexity:
 
 ### 1. Polling relay (simplest)
 
-A worker runs `SELECT ... FROM outbox WHERE sent_at IS NULL ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED` on a loop. Publishes, then `UPDATE sent_at = NOW()`. Works everywhere.
+A worker runs `SELECT ... FROM outbox WHERE sent_at IS NULL ORDER BY created_at LIMIT 100 FOR UPDATE SKIP LOCKED` on a loop. Publishes, then `UPDATE sent_at = NOW()`. Works everywhere.
 
 ### 2. Change Data Capture (CDC)
 

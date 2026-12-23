@@ -2,7 +2,7 @@
 slug: slack-events-per-second
 title: Slack — events per second across all workspaces
 prompt: Slack has ~65M daily active users. Each user triggers ~40 events/day (messages sent, presence updates, typing indicators, reactions). Events must be fanned out to active workspace members. Average workspace has 10 active members simultaneously. Estimate events/sec and fan-out events/sec.
-expectedRange: 200-400k fan-out events/sec peak
+expectedRange: 700k-1.1M fan-out events/sec peak
 category: qps
 hints:
   - Events/day / seconds/day → base rate.
@@ -15,7 +15,7 @@ hints:
 - Average events/sec: 2.6B / 86400 ≈ **~30k events/sec**
 - Peak (3×): **~90k events/sec**
 - Fan-out: each event broadcasts to ~10 recipients → **900k fan-out events/sec at peak**
-- Workspaces: ~2M active workspaces. Per workspace, ~45 events/sec on average at peak.
+- Workspaces: ~2M active workspaces. Per workspace, that is only ~0.05 events/sec on average at peak.
 
 ## What strong answers add
 

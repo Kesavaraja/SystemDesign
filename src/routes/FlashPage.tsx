@@ -1,17 +1,20 @@
 import { Check, Eye, RefreshCw, Repeat, Shuffle, X } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { DifficultyBadge } from '../components/DifficultyBadge'
 import { DifficultyFilter, type DifficultyFilterValue } from '../components/DifficultyFilter'
+import { useEvaluation } from '../evaluate/store.ts'
 import { flashcardsBySource, type Flashcard } from '../flash/extract'
+import { mistakeCards, type MistakeFlashcard } from '../flash/mistakes'
 import { dueNow, rate, reset, stats } from '../flash/queue'
 
-type SourceFilter = 'all' | 'topic' | 'journey'
+type SourceFilter = 'all' | 'topic' | 'journey' | 'mistake'
 
 const FILTERS: { value: SourceFilter; label: string }[] = [
   { value: 'all', label: 'All' },
   { value: 'topic', label: 'Curriculum' },
   { value: 'journey', label: 'Journey moments' },
+  { value: 'mistake', label: 'My mistakes' },
 ]
 
 function shuffle<T>(arr: T[]): T[] {
@@ -23,12 +26,107 @@ function shuffle<T>(arr: T[]): T[] {
   return a
 }
 
+function MistakeBody({
+  card,
+  revealed,
+  onReveal,
+  onRate,
+}: {
+  card: MistakeFlashcard
+  revealed: boolean
+  onReveal: () => void
+  onRate: (correct: boolean) => void
+}) {
+  const Answer = card.ordered ? 'ol' : 'ul'
+  return (
+    <>
+      <div className="flex items-center gap-2 text-xs text-muted">
+        <span className="chip text-accent">You missed this</span>
+        <Link to={`/topic/${card.topicSlug}`} className="hover:text-accent">
+          {card.topicTitle}
+        </Link>
+      </div>
+      <h2 className="text-xl font-semibold leading-snug">{card.prompt}</h2>
+      {card.designs && (
+        <div className="grid gap-4 text-sm sm:grid-cols-2">
+          {card.designs.map((d) => (
+            <div key={d.title} className="rounded-lg border border-border p-4">
+              <p className="font-semibold">{d.title}</p>
+              <ul className="mt-2 list-disc space-y-1 pl-5">
+                {d.points.map((p) => (
+                  <li key={p}>{p}</li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      )}
+      {!revealed ? (
+        <>
+          {card.options.length > 0 && (
+            <ul className="list-disc space-y-2 pl-5 text-muted">
+              {card.options.map((o) => (
+                <li key={o}>{o}</li>
+              ))}
+            </ul>
+          )}
+          <div className="py-6 text-center">
+            <button type="button" className="btn-primary" onClick={onReveal}>
+              <Eye size={16} /> Reveal
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="space-y-5">
+          <Answer
+            className={`space-y-1 font-medium ${
+              card.ordered ? 'list-decimal pl-5' : card.answer.length > 1 ? 'list-disc pl-5' : ''
+            }`}
+          >
+            {card.answer.map((a) => (
+              <li key={a}>{a}</li>
+            ))}
+          </Answer>
+          <p className="leading-relaxed">{card.explain}</p>
+          <div className="flex gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => onRate(false)}
+              className="btn flex-1 justify-center text-bad hover:border-bad"
+            >
+              <X size={16} /> Didn't know
+            </button>
+            <button
+              type="button"
+              onClick={() => onRate(true)}
+              className="btn-primary flex-1 justify-center"
+            >
+              <Check size={16} /> Got it
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  )
+}
+
 function CardBody({ card, onRate }: { card: Flashcard; onRate: (correct: boolean) => void }) {
   const [revealed, setRevealed] = useState(false)
 
   useEffect(() => {
     setRevealed(false)
   }, [card.id])
+
+  if (card.kind === 'mistake') {
+    return (
+      <MistakeBody
+        card={card}
+        revealed={revealed}
+        onReveal={() => setRevealed(true)}
+        onRate={onRate}
+      />
+    )
+  }
 
   if (card.kind === 'topic') {
     return (
@@ -177,9 +275,17 @@ function CardBody({ card, onRate }: { card: Flashcard; onRate: (correct: boolean
 }
 
 export function FlashPage() {
-  const [source, setSource] = useState<SourceFilter>('all')
+  const [params] = useSearchParams()
+  const [source, setSource] = useState<SourceFilter>(
+    params.get('source') === 'mistake' ? 'mistake' : 'all',
+  )
+  const evaluation = useEvaluation()
   const [difficulty, setDifficulty] = useState<DifficultyFilterValue>('All')
-  const sourceDeck = useMemo(() => flashcardsBySource(source), [source])
+  const sourceDeck = useMemo(() => {
+    if (source === 'topic' || source === 'journey') return flashcardsBySource(source)
+    const mistakes = mistakeCards(evaluation)
+    return source === 'mistake' ? mistakes : [...mistakes, ...flashcardsBySource('all')]
+  }, [source, evaluation])
   const deck = useMemo(() => {
     if (difficulty === 'All') return sourceDeck
     return sourceDeck.filter((c) => c.kind === 'topic' && c.difficulty === difficulty)
@@ -241,7 +347,7 @@ export function FlashPage() {
         <h1 className="text-3xl font-bold">Flashcards</h1>
         <p className="mt-2 text-muted">
           Curriculum pros/cons as flip cards. Journey moments as mini-prompts — pick the patterns that fix
-          each one. Rate yourself honestly; Leitner spacing moves wins out further and misses closer.
+          each one. Questions you missed in your evaluation come back here too. Rate yourself honestly; Leitner spacing moves wins out further and misses closer.
           Nothing leaves your device.
         </p>
         <div className="mt-4 flex flex-wrap items-center gap-3 text-sm text-muted">
@@ -278,7 +384,11 @@ export function FlashPage() {
 
       {!card ? (
         <div className="card py-16 text-center">
-          <p className="text-muted">No cards due. Reshuffle or come back later.</p>
+          <p className="text-muted">
+            {source === 'mistake' && !sourceDeck.length
+              ? 'No mistakes to review. Questions you miss in your evaluation appear here.'
+              : 'No cards due. Reshuffle or come back later.'}
+          </p>
         </div>
       ) : (
         <article className="card space-y-5">

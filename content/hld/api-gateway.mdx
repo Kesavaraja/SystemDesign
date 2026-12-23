@@ -170,7 +170,7 @@ Many orgs have both: an external gateway for public API, internal gateways per-t
     "Adds a hop (small latency cost) to every request.",
     "Config complexity grows with routes, policies, and upstream counts.",
   ]}
-  realWorld="Netflix's Zuul gateway (now Spring Cloud Gateway) was the original pattern-setter — one entry point for all device types. AWS API Gateway + Lambda is the serverless canonical stack. Envoy has become the de facto open-source data plane; Istio, Ambassador, and most modern gateways build on it. Kong is the most popular standalone API gateway in production (K8s-friendly, plugin ecosystem). GitHub's API traffic flows through a custom edge gateway stack. The BFF pattern was coined by SoundCloud and popularized by Netflix."
+  realWorld="Netflix's Zuul gateway was the original pattern-setter — one entry point for all device types. Spring Cloud Gateway is a separate project that replaced Zuul in Spring Cloud. AWS API Gateway + Lambda is the serverless canonical stack. Envoy has become the de facto open-source data plane; Istio, Ambassador, and most modern gateways build on it. Kong is the most popular standalone API gateway in production (K8s-friendly, plugin ecosystem). GitHub's API traffic flows through a custom edge gateway stack. The BFF pattern was coined by SoundCloud and popularized by Netflix."
 />
 
 ## Interview pitfalls

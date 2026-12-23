@@ -1,0 +1,87 @@
+---
+slug: server-and-memory-sizing
+title: Server and Memory Sizing
+level: SD
+difficulty: Intermediate
+tags: [capacity, estimation, scaling]
+prerequisites: [back-of-envelope-estimation, littles-law]
+summary: From peak requests per second to a number of machines, and from hot data to a cache size. Includes the headroom that keeps you up when a zone goes down.
+nextLevel:
+  - auto-scaling
+  - caching-strategies
+---
+
+## Servers in three steps
+
+1. **Peak load.** Requests per second at the daily peak, not the average.
+2. **What one server can do safely.** Its measured limit × a target of 60-70%. Near 100%, queues grow and latency climbs steeply, as [Little's law](/topic/littles-law) and queueing explain.
+3. **Divide, then add failure headroom.**
+
+> servers = peak requests per second ÷ (limit per server × target utilisation)
+
+*Peak 30,000 per second. One server manages 1,000 flat out. Target 60%.*
+
+30,000 ÷ 600 = **50 servers**.
+
+## Starting from CPU time
+
+If you know the CPU cost of a request instead, count cores:
+
+> cores = peak requests per second × CPU seconds per request ÷ target utilisation
+
+*10,000 per second at 14 ms of CPU, target 70%:* 10,000 × 0.014 = 140 busy cores. ÷ 0.7 = **200 cores**, or 25 machines with 8 cores.
+
+Use CPU time here, not response time. A request that takes 200 ms but spends 190 ms waiting for a database needs few cores. It does need threads or connections, and that is the Little's law sum.
+
+## Surviving the loss of a zone
+
+If you run in three zones, one can disappear. The other two must carry the peak.
+
+> servers per zone = servers needed ÷ (zones − 1)
+
+For the 50 servers above: 50 ÷ 2 = 25 per zone × 3 zones = **75 servers**. That is 50% extra with three zones, and 100% extra with two. More zones make the insurance cheaper.
+
+Do not count on auto-scaling to cover this. New machines take minutes, and everyone else in the region is asking for them at the same time.
+
+## Sizing a cache
+
+You do not cache everything. A small share of the data usually gets most of the traffic, so start with the hot 20%.
+
+> cache memory = items × hot fraction × (item size + overhead)
+
+*100 million products at 1 KB, 20% hot:* 20M × 1 KB = **20 GB**. Add about 50 to 100 bytes per key for the store's own bookkeeping, and some room to breathe. That fits on one machine, so a replica is for availability and not for space.
+
+Then check the other limit. A single Redis node handles very roughly 100,000 simple operations per second. If you need 500,000, you shard for throughput even though the data would fit.
+
+## Sizing connections
+
+Long-lived connections cost memory rather than CPU.
+
+> memory = connections × memory per connection
+
+*1 million WebSockets at 20 KB each:* **20 GB**. Spread over 20 servers, that is 50,000 connections and 1 GB each. The limit is usually not memory but how many clients you are willing to disconnect when one server restarts.
+
+<ProsCons
+  pros={[
+    "Turns a traffic number into a bill and a deployment plan.",
+    "Makes the cost of surviving a zone failure explicit.",
+    "Shows which limit you hit first: CPU, memory, connections or throughput.",
+  ]}
+  cons={[
+    "The per-server limit must be measured; a guess can be wrong by ten times.",
+    "Assumes requests cost about the same, which mixed workloads do not.",
+    "Says nothing about the database, which is often the real limit.",
+  ]}
+/>
+
+## In an interview
+
+- Say which resource runs out first and size for that one.
+- Name your utilisation target and why it is not 100%.
+- Ask what must keep working when a zone is lost, then show the extra servers.
+
+## Interview pitfalls
+
+- Sizing for the average.
+- Using response time where you need CPU time.
+- Adding app servers when the database is the bottleneck. They only send it more work.

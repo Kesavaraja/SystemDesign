@@ -2,7 +2,7 @@
 slug: youtube-upload-bandwidth
 title: YouTube — upload ingress bandwidth
 prompt: YouTube receives ~500 hours of video uploaded per minute. Assume average upload is 1080p at ~5 Mbps raw (so a 1-minute clip is 37 MB, a 1-hour clip is ~2.25 GB). Estimate the sustained upload ingress bandwidth in Gbps, and the total raw ingress storage per day.
-expectedRange: 15-25 Gbps sustained
+expectedRange: 120-190 Gbps sustained, ~1.6 PB/day raw
 category: bandwidth
 hints:
   - Convert hours/min to Gbps using the raw bitrate.
@@ -11,17 +11,17 @@ hints:
 
 ## Reference working
 
-- 500 hours/min = 30,000 min/hr worth of video received every 60 min
-- Throughput: 500 hours uploaded per minute means in any minute, the aggregate ingest equals 500 hours of real-time content transferred into servers.
-- Ingest bandwidth: 500 h × 60 min × 5 Mbps / 60 s = **2,500 Mbps sustained = ~2.5 Gbps** if uploads matched real-time.
-- But uploads happen faster than real-time (users upload a 1-hour video in 10-15 minutes). Realistic burst multiplier ~5×: **~12-25 Gbps sustained peak**.
+- 500 hours per minute = 30,000 minutes of video arriving every minute. That is the same as 30,000 videos streaming in at once.
+- Ingest bandwidth: 30,000 × 5 Mbps = **150,000 Mbps = 150 Gbps sustained**
+- Fast connections do not change this. A user who uploads an hour of video in 10 minutes sends the same bytes in a shorter burst, so the average stays the same.
 - Storage per day: 500 h/min × 60 min × 24 h = 720,000 h/day × 2.25 GB/h = **~1.6 PB/day raw**
 - After transcoding to 7 bitrates (144p-4K) adds 4-5× overhead = **~8 PB/day stored**
 - One year of uploads: **~3 EB stored**
+- Cross-check: 1.6 PB/day × 8 bits ÷ 86,400 s ≈ 150 Gbps
 
 ## What strong answers add
 
 - Note that 4K uploads at 25 Mbps shift the numbers significantly — YouTube averages likely higher than 5 Mbps now.
-- Live streaming adds another 1 Gbps+ sustained for the ~50k concurrent streams.
+- Live streaming adds more: 50k concurrent streams at 5 Mbps is another 250 Gbps.
 - Ingest capacity must handle 5-10× peak during major events — WWE, World Cup goals, Apple keynotes trigger synchronized uploads.
 - Compare: watch-side bandwidth is ~400 Tbps peak globally. Upload is a fraction of 1% of serve.

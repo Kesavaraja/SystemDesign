@@ -17,18 +17,18 @@ You have N instances of a service running version v1. You want to replace them w
 
 ## Rolling deployment
 
-Replace one instance at a time. The old is terminated, new instance starts, LB sends it traffic, repeat.
+Replace instances a few at a time. New ones start, the LB sends them traffic, old ones are terminated, repeat.
 
 ```
 [ v1 v1 v1 v1 v1 ]    start
-[ v2 v1 v1 v1 v1 ]    one instance swapped
+[ v2 v1 v1 v1 v1 ]    first instance swapped
 [ v2 v2 v1 v1 v1 ]
 ...
 [ v2 v2 v2 v2 v2 ]    done
 ```
 
-- Default for Kubernetes `kubectl rollout`.
-- No extra infra — same number of instances throughout.
+- Default for Kubernetes Deployments. Up to 25% extra pods may start, and up to 25% may be unavailable, unless you change `maxSurge` and `maxUnavailable`.
+- Little extra infra — at most a few more instances during the roll.
 - Both versions serve traffic during the roll; must be API-compatible.
 - Rollback = reverse the roll. Slow.
 - Zero downtime if health checks are set right.

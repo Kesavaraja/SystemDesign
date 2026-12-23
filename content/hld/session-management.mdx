@@ -18,7 +18,7 @@ nextLevel:
 Each user is routed to the same server for the duration of the session. Session data lives in local memory on that server.
 
 - **Pros**: fastest. No external lookup. No serialization.
-- **Cons**: server crash = session lost. Deployments require draining. Scaling out means half the users land on new servers with no session.
+- **Cons**: server crash = session lost. Deployments require draining. Scaling out does not move existing users, so new servers sit idle while old ones stay busy.
 - **Fits**: legacy apps. Low-stakes sessions where loss is tolerable.
 
 ### 2. Server-side session store (centralized)
@@ -78,7 +78,7 @@ Set-Cookie: session=abc123;
 
 - **HttpOnly**: non-negotiable. Blocks XSS from stealing the cookie.
 - **Secure**: non-negotiable. HTTPS only.
-- **SameSite**: Lax (default modern browsers) blocks cross-origin POSTs. Strict blocks all cross-origin. Pick based on OAuth needs.
+- **SameSite**: Lax (the default in Chrome and Edge) leaves the cookie off cross-site POSTs. Strict leaves it off every cross-site request. Pick based on OAuth needs.
 - **Max-Age**: short (1h) + refresh on activity, or long with sliding expiration.
 
 ## Sliding vs fixed expiration

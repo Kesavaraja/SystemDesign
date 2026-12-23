@@ -29,7 +29,7 @@ function HeadingWithId(Tag: 'h2' | 'h3') {
   }) {
     const id = slugifyHeading(getText(children))
     return (
-      <Tag id={id} className={`scroll-mt-24 ${className ?? ''}`.trim()} {...rest}>
+      <Tag id={id} className={`scroll-mt-32 ${className ?? ''}`.trim()} {...rest}>
         {children}
       </Tag>
     )

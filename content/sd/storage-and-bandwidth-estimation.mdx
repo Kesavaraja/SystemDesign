@@ -1,0 +1,96 @@
+---
+slug: storage-and-bandwidth-estimation
+title: Storage and Bandwidth Estimation
+level: SD
+difficulty: Beginner
+tags: [capacity, estimation, storage]
+prerequisites: [back-of-envelope-estimation]
+summary: How many bytes you keep and how many you move. Two sums, three multipliers people forget, and the bits-versus-bytes slip that is off by eight.
+nextLevel:
+  - sharding-strategies
+  - cdn-architecture
+---
+
+## Storage in four steps
+
+1. **Items per day.** Writes only. Reads add nothing.
+2. **Size of one item.** Estimate the fields, then round up.
+3. **Retention.** How long do you keep it? One year and five years are different designs.
+4. **Multipliers.** Replication, indexes and free space.
+
+> storage = items per day × size × days kept × copies
+
+## Sizes worth memorising
+
+| Thing | Rough size |
+|---|---|
+| An ID or a timestamp | 8 bytes |
+| A short text message with metadata | 200 bytes - 1 KB |
+| A database row | 0.5 - 1 KB |
+| A compressed photo | 200 KB - 2 MB |
+| One minute of 1080p video at 5 Mbps | ~40 MB |
+
+And the ladder: a thousand KB is an MB, then GB, TB, PB. Each step is ×1,000. Using 1,024 changes nothing at this precision.
+
+The useful trick is to pair them up. **A million things of 1 KB is 1 GB. A billion things of 1 KB is 1 TB.**
+
+## Worked example: chat history
+
+*1 billion messages per day at 500 bytes, kept for 5 years, 3 copies.*
+
+- Per day: 1B × 500 B = **500 GB**
+- Per year: 500 GB × 365 ≈ **180 TB**
+- Five years: ≈ **900 TB**
+- Three copies: ≈ **2.7 PB**
+
+One machine cannot hold that, so the messages must be sharded. If someone stores 2-10 TB per node, you are looking at hundreds of nodes, or more than a thousand. That is a conclusion, not just a number.
+
+## The three multipliers people forget
+
+- **Replication:** usually 3 copies. Object stores often use erasure coding, which costs nearer 1.5×.
+- **Indexes:** commonly add 20-100% to a table, depending on how many there are.
+- **Headroom:** disks should not run full. Compaction and rebalancing need space, so plan to stay near 70%.
+
+## Bandwidth
+
+> bandwidth = requests per second × size of each response
+
+Or, for streaming: people watching at once × bitrate.
+
+*A video service has 2 million people watching at 5 Mbps.* That is 10 million Mbps, or **10 Tbps**. No origin serves that, so the design starts with a CDN.
+
+*An API returns 20 KB at 7,000 requests per second.* That is 140 MB per second. In network units, × 8 ≈ **1.1 Gbps**. One 10 Gbps card copes.
+
+## Bits and bytes
+
+Storage is measured in bytes (B). Networks are measured in bits (b). There are 8 bits in a byte. Write the unit next to every number and convert once, at the end. Getting this wrong puts you out by a factor of eight, which is enough to change the design.
+
+## Uploads and downloads are different numbers
+
+Work out both directions. A photo app may take in 1 Gbps and send out 100 Gbps. They have different fixes: uploads go straight to object storage, downloads go through a CDN.
+
+<ProsCons
+  pros={[
+    "Tells you early whether the data fits on one machine.",
+    "Separates storage that grows for ever from traffic that does not.",
+    "Shows when the CDN is the main component rather than an optimisation.",
+  ]}
+  cons={[
+    "Item size is often guessed, and media sizes vary by a factor of ten.",
+    "Ignores compression and deduplication, which can cut the result several times over.",
+    "Totals hide growth: year five of a growing product is much larger than year one.",
+  ]}
+/>
+
+## In an interview
+
+- Give a per-day figure, a per-year figure and a total with copies.
+- Split metadata from media. The first goes in a database, the second in object storage.
+- Finish with the consequence: "2.7 PB, so we shard, and old messages move to cheaper storage."
+
+## Interview pitfalls
+
+- Leaving out replication.
+- Mixing up MB and Mb.
+- Counting reads as storage.
+- Forgetting to ask how long the data must be kept.

@@ -48,7 +48,7 @@ Jitter randomizes the wait.
 
 - **Full jitter** (recommended): `delay = random(0, base × 2^attempt)`. Half the waits are short, half long. Even distribution.
 - **Equal jitter**: `delay = (base × 2^attempt / 2) + random(0, base × 2^attempt / 2)`. Half fixed, half random.
-- **Decorrelated jitter**: `delay = min(max_delay, random(base, prev_delay × 3))`. The AWS library default.
+- **Decorrelated jitter**: `delay = min(max_delay, random(base, prev_delay × 3))`. Described in the same AWS article as full jitter.
 
 Full jitter is the industry standard for most workloads. A few percent faster recovery than no jitter; dramatically better under load.
 
@@ -91,7 +91,7 @@ Pair every retry with:
 - An **idempotency key** — see [idempotent consumer](/topic/idempotent-consumer).
 - A server that dedups by that key for a window (typically 24h).
 
-For `POST`/`PATCH`/`DELETE`, idempotency is on you. For `GET`/`PUT` (natively idempotent per HTTP spec), the operation itself is safe but you still want to cap retries.
+For `POST`/`PATCH`, idempotency is on you. For `GET`/`PUT`/`DELETE` (defined as idempotent by the HTTP spec), the operation itself is safe but you still want to cap retries.
 
 ## Where to retry
 

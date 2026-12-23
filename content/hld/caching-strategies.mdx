@@ -24,7 +24,7 @@ Cache-aside is the pragmatic default — it keeps the cache out of your write pa
 
 ## The two hard problems
 
-1. **Invalidation.** When data changes, which keys to invalidate? Cache-aside pushes this to the app layer, which is where the business logic lives — but it's also where bugs live.
+1. **Invalidation.** When data changes, which keys to invalidate? Cache-aside pushes this to the app layer, which is where the business logic lives — but it's also where bugs live. One to know: a reader misses and loads the old row, a writer updates the row and deletes the entry, then the reader stores the old row. The entry stays wrong until its TTL ends.
 2. **Stampedes.** A hot key expires, 10k requests all hit the DB. Fixes: single-flight (one lookup per key at a time), early refresh (refresh at 90% TTL), probabilistic early expiry.
 
 <ProsCons
@@ -42,6 +42,10 @@ Cache-aside is the pragmatic default — it keeps the cache out of your write pa
   ]}
   realWorld="Twitter's timeline is read-heavy by a huge margin. A multi-layer cache (Redis in front, local LRU in each service) keeps DB reads under 5% of traffic. The classic bug: a celebrity's followers change by millions in a day, invalidating a materialized timeline cache becomes its own scheduling problem."
 />
+
+## Watch the miss rate, not the hit rate
+
+Only misses reach the database. If the hit rate falls from 98% to 90%, misses go from 2% to 10%. That is five times the database load from a number that still looks healthy.
 
 ## TTL vs invalidation
 

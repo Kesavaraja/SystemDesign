@@ -122,10 +122,10 @@ The code above is not safe for concurrent use. Three options:
 
 1. **Single lock around every operation.** Simplest; scales to one thread.
 2. **Per-bucket locks on the hash map + list lock.** Complex, scales better.
-3. **Segmented LRU.** N independent LRU caches, keys hashed to one. Linear scalability; evicts per segment, so per-segment LRU isn't global.
+3. **Sharded LRU.** N independent LRU caches, keys hashed to one. Linear scalability; evicts per shard, so the LRU order isn't global.
 4. **CLOCK or CLOCK-Pro algorithms.** Approximate LRU, lock-free. What most production caches actually use.
 
-For a serious cache (not an interview), reach for Caffeine (Java) or Moka (Rust) — implements the W-TinyLFU algorithm, orders-of-magnitude better hit rate than LRU.
+For a serious cache (not an interview), reach for Caffeine (Java) or Moka (Rust) — implements the W-TinyLFU algorithm, which usually has a better hit rate than LRU.
 
 ## LRU variants
 
@@ -158,7 +158,7 @@ LRU is the default. Reach for a variant when the access pattern shows the weakne
     "No frequency awareness: a key accessed 1000× loses to one accessed 1× more recently.",
     "Doubly-linked list has poor cache locality — each node is a pointer chase.",
   ]}
-  realWorld="Redis's `maxmemory-policy allkeys-lru` uses a sampled LRU (looks at 5 random candidates, evicts the oldest) — exact LRU would be too expensive for in-memory use. Linux's page cache uses Clock-Pro (approximate LRU). Memcached uses exact LRU with per-slab lists. Caffeine (Java) and its clones in Go/Rust ship W-TinyLFU — the modern best-in-class choice for application caches."
+  realWorld="Redis's `maxmemory-policy allkeys-lru` uses a sampled LRU (looks at 5 random candidates, evicts the oldest) — exact LRU would be too expensive for in-memory use. Linux's page cache uses Clock-Pro (approximate LRU). Memcached splits each slab's LRU into hot, warm and cold lists. Caffeine (Java) and its clones in Go/Rust ship W-TinyLFU — the modern best-in-class choice for application caches."
 />
 
 ## Interview pitfalls

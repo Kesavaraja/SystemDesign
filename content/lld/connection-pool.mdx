@@ -53,7 +53,7 @@ See [Little's Law](/topic/littles-law) for the full math.
 - **Connection storms** on DB restart: 10,000 app connections trying to reconnect simultaneously can bring down the DB.
 - **Masking the real problem**: a pool of 500 hides that your queries are slow. Shrink to 20; slow queries now show up as "pool exhausted" errors — now you fix the queries.
 
-The famous HikariCP docs: "A small pool (configured by Little's Law) will outperform a large pool for essentially all workloads."
+HikariCP's pool-sizing guide makes the same point: you want a small pool, with threads waiting for a connection.
 
 ## Pool implementation
 

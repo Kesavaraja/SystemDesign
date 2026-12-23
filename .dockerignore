@@ -1,0 +1,16 @@
+# Send only what the build needs. Everything else (node_modules, zips, notes) stays out.
+*
+!package.json
+!package-lock.json
+!index.html
+!vite.config.ts
+!tsconfig.json
+!tsconfig.app.json
+!tsconfig.node.json
+!tailwind.config.ts
+!postcss.config.js
+!docker/nginx.conf
+!src
+!content
+!public
+**/*.test.ts

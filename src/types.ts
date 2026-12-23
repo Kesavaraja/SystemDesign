@@ -46,6 +46,8 @@ export interface InterviewFrontmatter {
   prompt: string
   references?: string[]
   rubric?: string[]
+  /** One area id or topic slug per rubric item, in the same order. */
+  rubricSkills?: string[]
   summary?: string
 }
 

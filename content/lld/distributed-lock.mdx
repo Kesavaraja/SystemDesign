@@ -147,7 +147,7 @@ Distributed locks are the last option, not the first.
     "Lock holder's clock skew is a correctness bug waiting to happen.",
     "Most distributed-lock use cases are better solved by leader election, idempotency, or optimistic concurrency.",
   ]}
-  realWorld="Google Chubby is the canonical implementation — most of Google's internal services depend on it. Zookeeper's recipes doc has a canonical distributed-lock implementation that's been copy-pasted into a thousand apps. Shopify's Semian and etcd's clientv3 Mutex are the modern Go/Ruby equivalents. The Kleppmann vs Antirez Redlock debate is required reading before you ship any distributed lock in production."
+  realWorld="Google Chubby is the canonical implementation — most of Google's internal services depend on it. Zookeeper's recipes doc has a canonical distributed-lock implementation that's been copy-pasted into a thousand apps. The Mutex in etcd's Go client is a modern equivalent. The Kleppmann vs Antirez Redlock debate is required reading before you ship any distributed lock in production."
 />
 
 ## Interview pitfalls

@@ -92,7 +92,7 @@ Lucene-based engines (Elasticsearch, OpenSearch, Solr) use **segment-based immut
 - Old segments are read-only; merged in the background.
 - Deletes are marked, not removed until next merge.
 
-Search freshness depends on how often segments are flushed + visible. Elasticsearch default: refresh every 1s. Faster = more I/O, less throughput. Slower = stale results.
+Search freshness depends on how often segments are flushed + visible. Elasticsearch default: refresh every 1s. Faster = more I/O, less throughput. Slower = stale results. Because the index always lags, never treat it as the source of truth: check stock, prices and permissions in the database.
 
 Real-time search (sub-second from write to visible in query) is possible but costs ingest throughput.
 

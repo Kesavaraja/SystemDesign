@@ -2,7 +2,7 @@
 slug: payment-ledger-writes
 title: Payment ledger — write throughput and retention
 prompt: A global payment processor handles 5,000 transactions per second at peak. Each transaction produces 4 ledger entries (debit from source, credit to destination, fee debit, fee credit). Ledger entries must be retained 7 years for compliance. Each entry is ~500 bytes. Estimate peak ledger write QPS, storage after 7 years, and daily backup bandwidth if backups run in 2 hours nightly.
-expectedRange: Peak 20k QPS, storage 20-30 TB, backup bandwidth 3-10 Gbps
+expectedRange: Peak 20k QPS, storage 600-900 TB raw (~2-2.5 PB with 3 copies), daily-delta backup 0.25-0.5 Gbps
 category: throughput+storage+networking
 hints:
   - 4 ledger entries per txn multiplies the write count.

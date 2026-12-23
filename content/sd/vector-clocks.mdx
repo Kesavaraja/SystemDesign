@@ -73,7 +73,7 @@ The vector grows with the number of writers. For a system with 1000 nodes, every
     "Still doesn't tell you *which* concurrent version to keep — you need a merge strategy.",
     "Developer-facing complexity: 'the system returned two values for one key' is confusing.",
   ]}
-  realWorld="Amazon's 2007 Dynamo paper introduced vector clocks to real-world distributed data stores — and Riak, Voldemort, and Cassandra (originally) all followed. Amazon's shopping cart used vector clocks + union merge: adds and deletes from concurrent sessions all preserved, which is why 'items you deleted come back' is a classic Dynamo-era bug. Most modern systems moved to HLCs (CockroachDB, YugaByte, Mongo) — simpler, still correct for most purposes."
+  realWorld="Amazon's 2007 Dynamo paper introduced vector clocks to real-world distributed data stores — and Riak and Voldemort followed. Cassandra chose last-write-wins timestamps instead. Amazon's shopping cart used vector clocks + union merge: adds from concurrent sessions were all preserved but deletes could be lost, which is why 'items you deleted come back' is a classic Dynamo-era bug. Most modern systems moved to HLCs (CockroachDB, YugaByte, Mongo) — simpler, still correct for most purposes."
 />
 
 ## Interview pitfalls

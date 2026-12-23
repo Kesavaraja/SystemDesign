@@ -38,7 +38,7 @@ The modern move is **cache at origin, serve from edge, invalidate by tag**.
 
 ## Cache key design
 
-Default cache key = URL. That's too coarse: `/products/42` for a logged-in user looks the same as for a bot. You split by:
+Default cache key = URL. Many CDNs include the query string, though CloudFront leaves it out unless you ask. The URL alone is too coarse: `/products/42` for a logged-in user looks the same as for a bot. You split by:
 
 - Query string (the ones that matter — strip tracking params).
 - `Accept-Language`, `Accept-Encoding`.
@@ -54,13 +54,13 @@ Hard problem. Options:
 
 - **TTL expiry.** Simplest. Content is stale for up to TTL.
 - **Purge by URL.** On write, call the CDN API to purge specific URLs. Reliable for ~hundreds per day, not millions.
-- **Purge by tag.** Attach tags to responses (`Cache-Tag: product-42, category-shoes`); purge all responses with a tag in one call. Fastly's signature feature; Cloudflare offers it on Enterprise.
+- **Purge by tag.** Attach tags to responses (`Cache-Tag: product-42, category-shoes`); purge all responses with a tag in one call. Fastly's signature feature; Cloudflare offers it too.
 - **Versioned URLs.** The nuclear option — change the URL. `/product/42?v=20261208`. New URL, instant "invalidation." Works great for assets, not for canonical pages (SEO, bookmarks).
 
 ## Compute at the edge
 
 The last 5 years turned CDNs into runtimes:
-- **Cloudflare Workers.** V8 isolates, ~50ms cold start, JS/Rust/Python.
+- **Cloudflare Workers.** V8 isolates, which load in about 5ms, JS/Rust/Python.
 - **Fastly Compute@Edge.** WebAssembly, faster cold starts.
 - **Lambda@Edge / CloudFront Functions.** AWS-flavored.
 
@@ -85,7 +85,7 @@ Use cases: A/B test routing, auth token validation, request normalization, geo-b
     "Cost grows with egress — bandwidth bills can rival compute.",
     "Debugging cache misses across 300 PoPs is its own skill; you need cache-status headers everywhere.",
   ]}
-  realWorld="Cloudflare serves ~20% of all HTTP requests on the public internet. Fastly, the smaller but technically deep competitor, built Compute@Edge in WebAssembly and shipped it to production in 2020. Netflix runs its own CDN (Open Connect) with servers placed inside ISP networks — a video segment never traverses the backbone. The 2021 Fastly outage took down half the internet for 49 minutes because one Fastly config change broke all their PoPs — a reminder that CDNs are new failure domains, not pure speedups."
+  realWorld="Cloudflare serves ~20% of all HTTP requests on the public internet. Fastly, the smaller but technically deep competitor, built Compute@Edge in WebAssembly and shipped it to production in 2020. Netflix runs its own CDN (Open Connect) with servers placed inside ISP networks — a video segment never traverses the backbone. In the 2021 Fastly outage, one customer's valid config change triggered a hidden bug, and 85% of the network returned errors; 95% was back within 49 minutes — a reminder that CDNs are new failure domains, not pure speedups."
 />
 
 ## Interview pitfalls

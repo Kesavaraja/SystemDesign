@@ -22,10 +22,13 @@ Request: "set X = 42"
 Append to WAL: "set X = 42, txn=12345"
   │ fsync
   ▼
+Apply in memory (B-tree pages in cache, LSM memtable)
+  │
+  ▼
 ACK to client "committed"
   │
   ▼  (lazily, in background)
-Apply to in-memory index + main storage (B-tree, LSM memtable, etc.)
+Flush to main storage (B-tree pages, SSTables)
 ```
 
 After a crash, replay the WAL from the last checkpoint. Any committed transaction is recovered; any in-progress one is rolled back (its WAL entries lack a `COMMIT` marker).

@@ -94,7 +94,12 @@ Be rigorous, not kind. L5/L6 interviewers call out hand-waving.`
           <Sparkles size={16} className="text-accent" /> Your attempt
         </h2>
         {!hasKey ? (
-          <ApiKeyGate onSaved={() => setHasKey(true)} />
+          <>
+            <ApiKeyGate onSaved={() => setHasKey(true)} />
+            <button type="button" onClick={() => setRevealed((r) => !r)} className="btn mt-4">
+              <Eye size={16} /> {revealed ? 'Hide' : 'Show'} reference
+            </button>
+          </>
         ) : (
           <>
             <label className="mb-1 block text-xs uppercase tracking-wider text-muted">Final number</label>

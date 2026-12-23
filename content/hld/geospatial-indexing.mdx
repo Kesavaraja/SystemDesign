@@ -25,10 +25,10 @@ Convert `(lat, lon)` to a base-32 string that preserves locality: nearby points 
 Empire State:   dr5ru6j
 Rockefeller:    dr5ru7h       ← shares 5-char prefix
 Brooklyn Bridge: dr5rt7u      ← shares 4-char prefix
-Chicago:        dp3wjzg       ← shares 2-char prefix
+Chicago:        dp3wjzg       ← shares 1-char prefix
 ```
 
-Prefix length controls precision — one character ≈ halving in each dimension. A 7-char prefix is ~150m × 150m; 6-char is ~1.2km × 600m.
+Prefix length controls precision — each character is 5 bits, so a cell gets 32× smaller: 4× on one side and 8× on the other. A 7-char prefix is ~150m × 150m; 6-char is ~1.2km × 600m.
 
 **Query**: compute the geohash for the search point + its 8 neighbors; range-scan each prefix; dedupe + distance-sort the candidates. Fast but has **edge bugs** — points near a cell boundary can be in a visually different cell. The 8-neighbor trick handles most cases; corner cases need a radius expansion.
 
