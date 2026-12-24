@@ -72,7 +72,11 @@ function rawContentPlugin(): Plugin {
   }
 }
 
+const rawBase = process.env.VITE_BASE || '/'
+const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`
+
 export default defineConfig({
+  base,
   plugins: [
     rawContentPlugin(),
     mdx({

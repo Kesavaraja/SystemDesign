@@ -25,7 +25,11 @@ function upsertMeta(attr: 'name' | 'property', key: string, value: string) {
 function absoluteUrl(path: string): string {
   if (/^https?:\/\//.test(path)) return path
   if (typeof window === 'undefined') return path
-  return new URL(path, window.location.origin).toString()
+  const base = import.meta.env.BASE_URL.endsWith('/')
+    ? import.meta.env.BASE_URL
+    : `${import.meta.env.BASE_URL}/`
+  const resolved = path.startsWith('/') ? `${base}${path.slice(1)}` : `${base}${path}`
+  return new URL(resolved, window.location.origin).toString()
 }
 
 function applyMeta({ title, description, image }: Required<MetaInput>) {

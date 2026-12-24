@@ -1,5 +1,6 @@
 import { MDXProvider as BaseMDXProvider } from '@mdx-js/react'
-import type { ReactNode } from 'react'
+import type { AnchorHTMLAttributes, ReactNode } from 'react'
+import { Link } from 'react-router-dom'
 import { ProsCons } from './ProsCons'
 
 export function slugifyHeading(text: string): string {
@@ -36,8 +37,24 @@ function HeadingWithId(Tag: 'h2' | 'h3') {
   }
 }
 
+function MdxLink({ href, children, ...rest }: AnchorHTMLAttributes<HTMLAnchorElement>) {
+  if (href && href.startsWith('/') && !href.startsWith('//')) {
+    return (
+      <Link to={href} {...rest}>
+        {children}
+      </Link>
+    )
+  }
+  return (
+    <a href={href} {...rest}>
+      {children}
+    </a>
+  )
+}
+
 const components = {
   ProsCons,
+  a: MdxLink,
   h2: HeadingWithId('h2'),
   h3: HeadingWithId('h3'),
 }

@@ -163,7 +163,7 @@ npm run build
 Produces `dist/`. Deploy to any static host:
 
 - **Vercel / Netlify / Cloudflare Pages:** connect the repo and point to `npm run build` + `dist`.
-- **GitHub Pages:** upload `dist` as the site.
+- **GitHub Pages:** push to `main` triggers [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml), which builds with the Pages `base_path` (`VITE_BASE`), copies `dist/index.html` to `dist/404.html` for client-side routes, and deploys `dist/`. In repository **Settings → Pages**, set **Source** to **GitHub Actions**.
 - **Your own server:** `nginx` serving `dist/` with the usual SPA fallback (`try_files $uri /index.html`).
 
 No environment variables, no API keys baked in. The user's Anthropic key lives only in their browser.
